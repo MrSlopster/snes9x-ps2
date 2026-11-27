@@ -1191,6 +1191,9 @@ void S9xFreezeToStream (STREAM stream)
 
 	FreezeBlock (stream, "VRA", Memory.VRAM, sizeof(Memory.VRAM));
 
+#ifdef _MIPS_ARCH_R5900
+	memcpy(Memory.RAM, S9xLowWRAM, 0x2000);
+#endif
 	FreezeBlock (stream, "RAM", Memory.RAM, sizeof(Memory.RAM));
 
 	FreezeBlock (stream, "SRA", Memory.SRAM, Memory.SRAM_SIZE);
@@ -1399,7 +1402,13 @@ int S9xUnfreezeFromStream (STREAM stream)
 			break;
 
 		if (fast)
+		{
 			result = UnfreezeBlock(stream, "RAM", Memory.RAM, sizeof(Memory.RAM));
+#ifdef _MIPS_ARCH_R5900
+			if (result == SUCCESS)
+				memcpy(S9xLowWRAM, Memory.RAM, 0x2000);
+#endif
+		}
 		else
 			result = UnfreezeBlockCopy(stream, "RAM", &local_ram, sizeof(Memory.RAM));
 		if (result != SUCCESS)
@@ -1575,7 +1584,12 @@ int S9xUnfreezeFromStream (STREAM stream)
 			memcpy(Memory.VRAM, local_vram, 0x10000);
 
 		if (local_ram)
+		{
 			memcpy(Memory.RAM, local_ram, 0x20000);
+#ifdef _MIPS_ARCH_R5900
+			memcpy(S9xLowWRAM, local_ram, 0x2000);
+#endif
+		}
 
 		if (local_sram)
 			memcpy(Memory.SRAM, local_sram, Memory.SRAM_SIZE);

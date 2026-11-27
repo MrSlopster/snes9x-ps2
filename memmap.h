@@ -16,6 +16,16 @@
 #include <vector>
 #include <cstdint>
 
+#ifdef _MIPS_ARCH_R5900
+/* PS2: SNES Low WRAM ($0000-$1FFF, 8 KB) lives in the top half of EE
+ * scratchpad RAM (0x70002000-0x70003FFF): zero D-cache misses on every
+ * direct-page, stack and low-RAM access. Upper WRAM ($2000-$1FFFF) stays
+ * in Memory.RAM; save states copy the 8 KB back and forth. */
+#define S9xLowWRAM ((uint8 *) 0x70002000)
+#elif defined(_EE)
+#define S9xLowWRAM (Memory.RAM)
+#endif
+
 struct CMemory
 {
 	enum

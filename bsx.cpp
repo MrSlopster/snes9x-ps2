@@ -100,8 +100,13 @@ static void BSX_Map_SNES (void)
 	// Banks 00->3F and 80->BF
 	for (c = 0; c < 0x400; c += 16)
 	{
+#ifdef _MIPS_ARCH_R5900
+		Map[c + 0] = Map[c + 0x800] = S9xLowWRAM;
+		Map[c + 1] = Map[c + 0x801] = S9xLowWRAM;
+#else
 		Map[c + 0] = Map[c + 0x800] = RAM;
 		Map[c + 1] = Map[c + 0x801] = RAM;
+#endif
 		BlockIsRAM[c + 0] = BlockIsRAM[c + 0x800] = TRUE;
 		BlockIsRAM[c + 1] = BlockIsRAM[c + 0x801] = TRUE;
 
@@ -473,7 +478,11 @@ static void BSX_Map_RAM (void)
 	// Banks 7E->7F
 	for (c = 0; c < 16; c++)
 	{
+#ifdef _MIPS_ARCH_R5900
+		Map[c + 0x7E0] = (c < 2) ? S9xLowWRAM : RAM;
+#else
 		Map[c + 0x7E0] = RAM;
+#endif
 		Map[c + 0x7F0] = RAM + 0x10000;
 		BlockIsRAM[c + 0x7E0] = TRUE;
 		BlockIsRAM[c + 0x7F0] = TRUE;

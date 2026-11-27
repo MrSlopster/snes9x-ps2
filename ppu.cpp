@@ -1216,7 +1216,12 @@ uint8 S9xGetPPU (uint16 Address)
 			case 0x2180: // WMDATA
 				if (!CPU.InWRAMDMAorHDMA)
 				{
+#ifdef _MIPS_ARCH_R5900
+					uint32 a = PPU.WRAM++;
+					byte = (a < 0x2000) ? S9xLowWRAM[a] : Memory.RAM[a];
+#else
 					byte = Memory.RAM[PPU.WRAM++];
+#endif
 					PPU.WRAM &= 0x1ffff;
 				}
 				else

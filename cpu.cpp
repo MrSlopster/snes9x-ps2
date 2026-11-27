@@ -106,6 +106,9 @@ void S9xReset (void)
 	S9xResetSaveTimer(FALSE);
 
 	memset(Memory.RAM, 0x55, sizeof(Memory.RAM));
+#ifdef _MIPS_ARCH_R5900
+	memset(S9xLowWRAM, 0x55, 0x2000);
+#endif
 	memset(Memory.VRAM, 0x00, sizeof(Memory.VRAM));
 	memset(Memory.FillRAM, 0, 0x8000);
 

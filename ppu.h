@@ -607,7 +607,15 @@ static inline void REGISTER_2122 (uint8 Byte)
 
 static inline void REGISTER_2180 (uint8 Byte)
 {
+#ifdef _MIPS_ARCH_R5900
+	uint32 a = PPU.WRAM++;
+	if (a < 0x2000)
+		S9xLowWRAM[a] = Byte;
+	else
+		Memory.RAM[a] = Byte;
+#else
 	Memory.RAM[PPU.WRAM++] = Byte;
+#endif
 	PPU.WRAM &= 0x1ffff;
 }
 

@@ -936,6 +936,9 @@ bool8 CMemory::Init (void)
 	std::fill(SRAMStorage.begin(), SRAMStorage.end(), 0);
 	SRAM = &SRAMStorage[0];
 	memset(RAM, 0,  sizeof(RAM));
+#ifdef _MIPS_ARCH_R5900
+	memset(S9xLowWRAM, 0, 0x2000);
+#endif
 	memset(VRAM, 0, sizeof(VRAM));
 
 	memset(IPPU.TileCache[TILE_2BIT], 0,       MAX_2BIT_TILES * 64);
@@ -2608,10 +2611,18 @@ void CMemory::map_index (uint32 bank_s, uint32 bank_e, uint32 addr_s, uint32 add
 void CMemory::map_System (void)
 {
 	// will be overwritten
+#ifdef _MIPS_ARCH_R5900
+	map_space(0x00, 0x3f, 0x0000, 0x1fff, S9xLowWRAM);
+#else
 	map_space(0x00, 0x3f, 0x0000, 0x1fff, RAM);
+#endif
 	map_index(0x00, 0x3f, 0x2000, 0x3fff, MAP_PPU, MAP_TYPE_I_O);
 	map_index(0x00, 0x3f, 0x4000, 0x5fff, MAP_CPU, MAP_TYPE_I_O);
+#ifdef _MIPS_ARCH_R5900
+	map_space(0x80, 0xbf, 0x0000, 0x1fff, S9xLowWRAM);
+#else
 	map_space(0x80, 0xbf, 0x0000, 0x1fff, RAM);
+#endif
 	map_index(0x80, 0xbf, 0x2000, 0x3fff, MAP_PPU, MAP_TYPE_I_O);
 	map_index(0x80, 0xbf, 0x4000, 0x5fff, MAP_CPU, MAP_TYPE_I_O);
 }
@@ -2619,7 +2630,12 @@ void CMemory::map_System (void)
 void CMemory::map_WRAM (void)
 {
 	// will overwrite others
+#ifdef _MIPS_ARCH_R5900
+	map_space(0x7e, 0x7e, 0x0000, 0x1fff, S9xLowWRAM);
+	map_space(0x7e, 0x7e, 0x2000, 0xffff, RAM);
+#else
 	map_space(0x7e, 0x7e, 0x0000, 0xffff, RAM);
+#endif
 	map_space(0x7f, 0x7f, 0x0000, 0xffff, RAM + 0x10000);
 }
 

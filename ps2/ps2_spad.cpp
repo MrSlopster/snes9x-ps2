@@ -4,7 +4,8 @@
  *           the Makefile; zeroed in ps2_main.cpp)
  *   0x0100  the 65816's five opcode tables, 0x400 each (cpuexec.h)
  *   0x1500  its four opcode length tables, 0x100 each
- *   0x1900  free */
+ *   0x1900  free (1792 B)
+ *   0x2000  SNES Low WRAM ($0000-$1FFF, 8 KB; memmap.h S9xLowWRAM) */
 
 #define EE_SPAD_TABLES_ORIGINALS
 #include <string.h>
@@ -28,5 +29,6 @@ void ps2_spad_init(void)
 	memcpy(base + 0x1500, S9xOpLengthsM1X0, 0x100);
 	memcpy(base + 0x1600, S9xOpLengthsM0X1, 0x100);
 	memcpy(base + 0x1700, S9xOpLengthsM0X0, 0x100);
+	memset((void *)0x70001900, 0, 0x2700);
 #endif
 }
