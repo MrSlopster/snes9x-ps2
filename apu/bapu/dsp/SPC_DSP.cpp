@@ -574,6 +574,7 @@ inline void SPC_DSP::run_counters()
  * the original, not the remainder: callers only test for zero. */
 struct ee_rate_t { unsigned short offset, mask; unsigned char factor; };
 static ee_rate_t ee_rates [32];
+static uint32_t  ee_rate_recip [32]; /* ceil(2^32 / rate) for division-free % rate */
 static bool ee_rates_ready = false;
 
 static void ee_init_rates()
@@ -587,8 +588,10 @@ static void ee_init_rates()
 		{
 			e.factor = 3; // never fires
 			e.mask   = 0;
+			ee_rate_recip [r] = 0;
 			continue;
 		}
+		ee_rate_recip [r] = rate > 1 ? (uint32_t) ((0x100000000ULL + rate - 1) / rate) : 0;
 		e.factor = 0;
 		if ( rate % 3 == 0 ) { e.factor = 1; rate /= 3; }
 		else if ( rate % 5 == 0 ) { e.factor = 2; rate /= 5; }
@@ -1541,10 +1544,18 @@ int SPC_DSP::fast_run( int n )
 				{
 					// Nothing moved. With the same inputs nothing will until
 					// the counter next fires for this rate - and if it fired
-					// just now, not then either.
-					unsigned const rate = counter_rates [ee_env_rate];
-					unsigned const wait = ((unsigned) c + counter_offsets [ee_env_rate]) % rate;
-					quiet = wait ? (int) wait - 1 : n;
+					// just now, not then either. Division-free reciprocal
+					// (exact for all x < 32768).
+					if ( ee_env_rate == 0 || ee_env_rate == 31 )
+						quiet = n;
+					else
+					{
+						unsigned const rate = counter_rates [ee_env_rate];
+						unsigned const x    = (unsigned) c + counter_offsets [ee_env_rate];
+						unsigned const q    = (unsigned) (((uint64_t) x * ee_rate_recip [ee_env_rate]) >> 32);
+						unsigned const wait = x - q * rate;
+						quiet = wait ? (int) wait - 1 : n;
+					}
 				}
 			}
 

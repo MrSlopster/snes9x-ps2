@@ -73,7 +73,11 @@ struct CMemory
 	std::vector<uint8_t> SRAMStorage;
 	uint8	*SRAM;
 	const size_t SRAM_SIZE = 0x80000;
+#ifdef _MIPS_ARCH_R5900
+	uint8	VRAM[0x10000] __attribute__((aligned(16)));
+#else
 	uint8	VRAM[0x10000];
+#endif
 	uint8	*FillRAM;
 	uint8	*BWRAM;
 	uint8	*C4RAM;

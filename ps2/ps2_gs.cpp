@@ -274,6 +274,60 @@ static inline void tile_xy(const Atlas &a, unsigned n, int &tx, int &ty)
 	}
 }
 
+#ifdef _MIPS_ARCH_R5900
+/* R5900 128-bit MMI helpers: pack 32 4bpp pixels (32 unpacked bytes ->
+ * 16 nibble-packed bytes) and de-interleave Mode 7 VRAM (odd bytes of
+ * 16-bit words -> contiguous 8-bit pixels) straight into the UCAB stream. */
+static inline void mmi_pack_4bpp_32(const uint8 *src16, uint8 *dst16)
+{
+	__asm__ __volatile__(
+		"lq     $8,  0(%1)\n\t"
+		"lq     $9,  16(%1)\n\t"
+		"psllh  $10, $8,  12\n\t"
+		"psrlh  $10, $10, 12\n\t"
+		"psrlh  $11, $8,  8\n\t"
+		"psllh  $11, $11, 4\n\t"
+		"por    $8,  $10, $11\n\t"
+		"psllh  $10, $9,  12\n\t"
+		"psrlh  $10, $10, 12\n\t"
+		"psrlh  $11, $9,  8\n\t"
+		"psllh  $11, $11, 4\n\t"
+		"por    $9,  $10, $11\n\t"
+		"ppacb  $8,  $9,  $8\n\t"
+		"sq     $8,  0(%0)\n\t"
+		:
+		: "r"(dst16), "r"(src16)
+		: "$8", "$9", "$10", "$11", "memory");
+}
+
+static inline void mmi_m7_2rows(const uint8 *src16, uint8 *dst16)
+{
+	__asm__ __volatile__(
+		"lq     $8, 0(%1)\n\t"
+		"lq     $9, 16(%1)\n\t"
+		"psrlh  $8, $8, 8\n\t"
+		"psrlh  $9, $9, 8\n\t"
+		"ppacb  $8, $9, $8\n\t"
+		"sq     $8, 0(%0)\n\t"
+		:
+		: "r"(dst16), "r"(src16)
+		: "$8", "$9", "memory");
+}
+
+static inline u64 mmi_m7_1row(const uint8 *src16)
+{
+	u64 row;
+	__asm__ __volatile__(
+		"lq     $8, 0(%1)\n\t"
+		"psrlh  $8, $8, 8\n\t"
+		"ppacb  %0, $0, $8\n\t"
+		: "=r"(row)
+		: "r"(src16)
+		: "$8");
+	return row;
+}
+#endif
+
 static void tile_upload(const Atlas &a, unsigned n, const uint8 *pix)
 {
 	int x, y;
@@ -281,8 +335,18 @@ static void tile_upload(const Atlas &a, unsigned n, const uint8 *pix)
 	if (a.psm == GS_PSM_4)
 	{
 		uint8 *d = (uint8 *)image(a.tbp, a.tbw, GS_PSM_4, x, y, 8, 8, 32);
-		for (int i = 0; i < 32; i++)
-			d[i] = (uint8)((pix[i * 2] & 15) | (pix[i * 2 + 1] << 4));
+#ifdef _MIPS_ARCH_R5900
+		if (((uintptr_t)pix & 15) == 0)
+		{
+			mmi_pack_4bpp_32(pix, d);
+			mmi_pack_4bpp_32(pix + 32, d + 16);
+		}
+		else
+#endif
+		{
+			for (int i = 0; i < 32; i++)
+				d[i] = (uint8)((pix[i * 2] & 15) | (pix[i * 2 + 1] << 4));
+		}
 	}
 	else
 		memcpy(image(a.tbp, a.tbw, GS_PSM_8, x, y, 8, 8, 64), pix, 64);
@@ -321,23 +385,37 @@ static void m7_upload_half_row(unsigned cy, unsigned cx0)
 	const uint8 *map = Memory.VRAM + (cy * 128 + cx0) * 2;
 	for (unsigned c = 0; c < 64; c++)
 	{
-		const uint8 *src = Memory.VRAM + 1 + (map[c * 2] << 7);
+		unsigned ch = map[c * 2];
+		m7_shown[cy * 128 + cx0 + c] = (uint8)ch;
 		uint8 *o = d + c * 8;
-		m7_shown[cy * 128 + cx0 + c] = map[c * 2];
+#ifdef _MIPS_ARCH_R5900
+		const uint8 *src = Memory.VRAM + (ch << 7);
+		for (unsigned py = 0; py < 8; py++, src += 16, o += 512)
+			*(u64 *)o = mmi_m7_1row(src);
+#else
+		const uint8 *src = Memory.VRAM + 1 + (ch << 7);
 		for (unsigned py = 0; py < 8; py++, src += 16, o += 512)
 			for (unsigned px = 0; px < 8; px++)
 				o[px] = src[px * 2];
+#endif
 	}
 }
 
 static void m7_upload_cell(unsigned cell)
 {
-	m7_shown[cell] = Memory.VRAM[cell * 2];
+	unsigned ch = Memory.VRAM[cell * 2];
+	m7_shown[cell] = (uint8)ch;
 	uint8 *d = (uint8 *)image(vram->m7 >> 6, 1024 / 64, GS_PSM_8, (int)(cell & 127) * 8, (int)(cell >> 7) * 8, 8, 8, 64);
-	const uint8 *src = Memory.VRAM + 1 + (Memory.VRAM[cell * 2] << 7);
+#ifdef _MIPS_ARCH_R5900
+	const uint8 *src = Memory.VRAM + (ch << 7);
+	for (unsigned py = 0; py < 8; py += 2, src += 32, d += 16)
+		mmi_m7_2rows(src, d);
+#else
+	const uint8 *src = Memory.VRAM + 1 + (ch << 7);
 	for (unsigned py = 0; py < 8; py++, src += 16, d += 8)
 		for (unsigned px = 0; px < 8; px++)
 			d[px] = src[px * 2];
+#endif
 }
 
 static void m7_update(void)
