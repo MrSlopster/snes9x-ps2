@@ -142,7 +142,9 @@ extern "C" {
 
 bool8 S9xInitUpdate(void)
 {
-	ps2_gs_frame_begin(ps2_cfg.overlay != PS2_OVERLAY_OFF || GFX.InfoStringTimeout > 0);
+	/* Only core-rendered overlays (FPS counter, InfoString) draw into
+	 * GFX.Screen; the profiler overlay draws straight via GS sprites. */
+	ps2_gs_frame_begin(Settings.DisplayFrameRate || GFX.InfoStringTimeout > 0);
 	return TRUE;
 }
 

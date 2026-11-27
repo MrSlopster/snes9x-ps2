@@ -46,6 +46,10 @@ void ps2_gs_frame_begin(bool overlay);
 bool ps2_gs_frame_picture(int width, int height);
 /* For a GS frame: lay the overlay over it and send everything. */
 void ps2_gs_frame_end(int width, int height);
+/* True between ps2_gs_frame_picture()==true and ps2_gs_frame_end(). */
+bool ps2_gs_frame_active(void);
+/* Draw yellow-with-outline overlay text directly via GS font sprites. */
+void ps2_gs_overlay_text(int x, int y, const char *s, int width, int height);
 
 /* Forget everything in GS memory (ROM load, state load, layout change). */
 void ps2_gs_reset(void);

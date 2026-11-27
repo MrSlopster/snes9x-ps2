@@ -32,3 +32,6 @@ void ps2_menu_status(const char *title, const char *text, const char *detail);
 
 /* Draw text into GFX.Screen over a rendered game frame (width x height). */
 void ps2_menu_overlay_text(int x, int y, const char *s, int width, int height);
+
+/* Access one row (128 chars) of the 8x9 bitmap font (14 * 9 rows total). */
+const char *ps2_menu_font_row(int y);

@@ -115,6 +115,11 @@ static void draw_text(int col, int row, const char *s, uint16 fg, int max_cols =
 		draw_char(col + i, row, (unsigned char)((cut && i == max_cols - 1) ? '~' : s[i]), fg);
 }
 
+const char *ps2_menu_font_row(int y)
+{
+	return (y >= 0 && y < 14 * CHAR_H) ? font[y] : NULL;
+}
+
 /* Text on top of a game frame (profiler): yellow with black outline,
  * clipped to the rendered frame size. */
 void ps2_menu_overlay_text(int x, int y, const char *s, int width, int height)

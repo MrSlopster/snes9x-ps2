@@ -22,6 +22,7 @@ extern "C" {
 
 #include "ps2_gs.h"
 #include "ps2_video.h"
+#include "ps2_menu.h"
 #include "ps2_net.h"
 #include "ps2_watchdog.h"
 
@@ -35,16 +36,32 @@ static const Ps2GsVram *vram = NULL;
 
 /* GIF packets are built in order into one of two buffers and sent when a
  * buffer fills or the frame ends; the other buffer is filled while the
- * GS works through the first. */
+ * GS works through the first. On R5900 the CPU writes through the UCAB
+ * (uncached accelerated, 0x30000000) segment: 64-byte write-combining
+ * bursts straight to RDRAM, zero D-cache pollution and no FlushCache(0). */
 #define STREAM_QW 16384 /* 256 KB each */
+static u64 *stream_phys[2];
 static u64 *stream[2];
 static int cur = 0;
 static u64 *sp, *send_limit; /* write position, flush threshold */
-static u64 *run_tag = NULL;  /* open REGLIST run of tiles, or NULL */
-static unsigned run_count;
+static u64 *run_tag = NULL;  /* open REGLIST run (tiles or Mode 7), or NULL */
+static unsigned run_count, run_nreg;
+/* Cached GS drawing state across consecutive tile sprites so unchanged
+ * TEX0 / RGBAQ / PRIM registers are omitted (no redundant CLUT reloads). */
+static u64 stream_tex0 = ~0ull, stream_rgbaq = ~0ull;
+static bool stream_prim_sprite = false;
 
-#define TILE_REGS 6 /* TEX0, RGBAQ, UV, XYZ2, UV, XYZ2 */
-#define TILE_QW 3
+#define TILE_REGS 4 /* UV, XYZ2, UV, XYZ2 */
+#define TILE_QW 2
+#define M7_REGS 8 /* ST, XYZ3, ST, XYZ3, ST, XYZ2, ST, XYZ2 */
+#define M7_QW 4
+
+static inline void stream_invalidate_state(void)
+{
+	stream_tex0 = ~0ull;
+	stream_rgbaq = ~0ull;
+	stream_prim_sprite = false;
+}
 
 static void stream_begin(void)
 {
@@ -57,7 +74,7 @@ static inline void run_close(void)
 {
 	if (run_tag)
 	{
-		run_tag[0] = GIF_SET_TAG(run_count, 1, 0, 0, GIF_FLG_REGLIST, TILE_REGS);
+		run_tag[0] = GIF_SET_TAG(run_count, 1, 0, 0, GIF_FLG_REGLIST, run_nreg);
 		run_tag = NULL;
 	}
 }
@@ -72,9 +89,15 @@ static void stream_send(void)
 		ps2_gs_stats.sends++;
 		PS2_STAGE("gs: waiting for the previous buffer's DMA");
 		dma_wait_fast();
+#ifdef _MIPS_ARCH_R5900
+		/* Drain the UCAB write-combining buffer before starting DMA. */
+		__asm__ __volatile__("sync.l" ::: "memory");
+		(void)*(volatile u32 *)((u32)stream_phys[cur] | 0x20000000u);
+#else
 		FlushCache(0);
+#endif
 		PS2_STAGE("gs: sending a buffer");
-		dma_channel_send_normal(DMA_CHANNEL_GIF, stream[cur], qw, 0, 0);
+		dma_channel_send_normal(DMA_CHANNEL_GIF, stream_phys[cur], qw, 0, 0);
 		PS2_STAGE("gs: buffer sent");
 		cur ^= 1;
 	}
@@ -183,13 +206,14 @@ static void clut_update(void)
 	{
 		memcpy(shadow8, c, sizeof(shadow8));
 		ps2_gs_stats.clut8++;
-		uint16 *img = (uint16 *)image(vram->clut[1] >> 6, 1, GS_PSM_16, 0, 0, 16, 16, 512);
+		uint16 tmp[256];
 		for (unsigned i = 0; i < 256; i++)
 		{
 			/* CSM1 order: bits 3 and 4 of the index swapped */
 			unsigned pos = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
-			img[pos] = (uint16)(i ? ((c[i] & 0x7FFF) | 0x8000) : 0);
+			tmp[pos] = (uint16)(i ? ((c[i] & 0x7FFF) | 0x8000) : 0);
 		}
+		memcpy(image(vram->clut[1] >> 6, 1, GS_PSM_16, 0, 0, 16, 16, 512), tmp, 512);
 		any = true;
 	}
 	else if (!uses8)
@@ -200,6 +224,8 @@ static void clut_update(void)
 	{
 		u64 *p = ad(1);
 		AD(p, 0, GS_REG_TEXFLUSH);
+		/* CLUT contents changed: force TEX0 reload on the next tile. */
+		stream_tex0 = ~0ull;
 	}
 }
 
@@ -214,44 +240,44 @@ struct Atlas
 {
 	int tbp, tbw, psm, tw, th, cols;
 	uint8 *valid;
-	const uint16 *pos; /* texel position of each tile: x | y << 16 ... as two tables */
-	u64 tex0;          /* TEX0 without the CLUT pointer */
+	u64 tex0; /* TEX0 without the CLUT pointer */
 };
 static Atlas atlas[3]; /* by BG.TileShift - 4 */
-/* Tile positions (no divisions per tile: the R5900 takes 37 cycles each). */
-static uint16 pos_x127[4096], pos_y127[4096], pos_x63[2048], pos_y63[2048];
 
 static void atlas_setup(void)
 {
-	static bool tables = false;
-	if (!tables)
-	{
-		for (unsigned n = 0; n < 4096; n++)
-			pos_x127[n] = (uint16)(8 + (n % 127) * 8), pos_y127[n] = (uint16)(8 + (n / 127) * 8);
-		for (unsigned n = 0; n < 2048; n++)
-			pos_x63[n] = (uint16)(8 + (n % 63) * 8), pos_y63[n] = (uint16)(8 + (n / 63) * 8);
-		tables = true;
-	}
-	atlas[0] = { vram->atlas2 >> 6, 1024 / 64, GS_PSM_4, 10, 9, 127, S9xGSTileValid2, NULL, 0 };
-	atlas[1] = { vram->atlas4 >> 6, 512 / 64, GS_PSM_4, 9, 9, 63, S9xGSTileValid4, NULL, 0 };
-	atlas[2] = { vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 63, S9xGSTileValid8, NULL, 0 };
+	atlas[0] = { vram->atlas2 >> 6, 1024 / 64, GS_PSM_4, 10, 9, 127, S9xGSTileValid2, 0 };
+	atlas[1] = { vram->atlas4 >> 6, 512 / 64, GS_PSM_4, 9, 9, 63, S9xGSTileValid4, 0 };
+	atlas[2] = { vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 63, S9xGSTileValid8, 0 };
 	for (int i = 0; i < 3; i++)
 		atlas[i].tex0 = GS_SET_TEX0(atlas[i].tbp, atlas[i].tbw, atlas[i].psm, atlas[i].tw, atlas[i].th, 1, 0, 0,
 					    GS_PSM_16, 0, 0, 1);
 }
 
-static inline int tile_x(const Atlas &a, unsigned n)
+/* Exact division/remainder by 127 (n < 4096) or 63 (n < 2048) with shifts
+ * and adds: avoids both 37-cycle divisions and 24 KB of LUTs in D-cache. */
+static inline void tile_xy(const Atlas &a, unsigned n, int &tx, int &ty)
 {
-	return a.cols == 127 ? pos_x127[n] : pos_x63[n];
-}
-static inline int tile_y(const Atlas &a, unsigned n)
-{
-	return a.cols == 127 ? pos_y127[n] : pos_y63[n];
+	if (a.cols == 127)
+	{
+		unsigned q = (n + (n >> 7) + 1) >> 7;
+		unsigned r = n - (q << 7) + q;
+		tx = (int)(8 + (r << 3));
+		ty = (int)(8 + (q << 3));
+	}
+	else
+	{
+		unsigned q = (n + (n >> 6) + 1) >> 6;
+		unsigned r = n - (q << 6) + q;
+		tx = (int)(8 + (r << 3));
+		ty = (int)(8 + (q << 3));
+	}
 }
 
 static void tile_upload(const Atlas &a, unsigned n, const uint8 *pix)
 {
-	int x = tile_x(a, n), y = tile_y(a, n);
+	int x, y;
+	tile_xy(a, n, x, y);
 	if (a.psm == GS_PSM_4)
 	{
 		uint8 *d = (uint8 *)image(a.tbp, a.tbw, GS_PSM_4, x, y, 8, 8, 32);
@@ -432,6 +458,7 @@ static bool frame_open = false;
  * same sprite ends up on top carrying its own priority. */
 struct TileRec
 {
+	u64 tex0, rgbaq;
 	u64 r[TILE_REGS];
 };
 #define OBJ_MAX 8192
@@ -646,6 +673,8 @@ static void cw_mask(void)
 
 static void flat_rect(int x0, int y0, int x1, int y1, unsigned z, unsigned rgb, unsigned alpha, int abe)
 {
+	stream_rgbaq = ~0ull;
+	stream_prim_sprite = false;
 	u64 *p = ad(4);
 	AD(p, GS_SET_PRIM(6, 0, 0, 0, abe, 0, 0, 0, 0), GS_REG_PRIM);
 	AD(p, (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32), GS_REG_RGBAQ);
@@ -663,6 +692,7 @@ void S9xGSScreen(bool8 sub)
 	if (sub)
 		sub_drawn = true;
 
+	stream_invalidate_state();
 	u64 *p = ad(14);
 	AD(p, GS_SET_FRAME((sub ? vram->sub : vram->target) >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
 	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 0), GS_REG_ZBUF);
@@ -698,22 +728,43 @@ void S9xGSOBJBegin(void)
 	}
 }
 
-static void tile_emit(const TileRec &t)
+static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u64 xyz1)
 {
+	if (tex0 != stream_tex0 || rgbaq != stream_rgbaq || !stream_prim_sprite)
+	{
+		unsigned n = (tex0 != stream_tex0) + (rgbaq != stream_rgbaq) + (!stream_prim_sprite);
+		u64 *p = ad(n);
+		if (!stream_prim_sprite)
+		{
+			/* The tag's PRIM field only counts in PACKED mode: set the
+			 * register (a textured sprite, texel coordinates) by hand. */
+			AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+			stream_prim_sprite = true;
+		}
+		if (tex0 != stream_tex0)
+		{
+			AD(p, tex0, GS_REG_TEX0);
+			stream_tex0 = tex0;
+		}
+		if (rgbaq != stream_rgbaq)
+		{
+			AD(p, rgbaq, GS_REG_RGBAQ);
+			stream_rgbaq = rgbaq;
+		}
+	}
 	if (!run_tag)
 	{
-		/* The tag's PRIM field only counts in PACKED mode: set the
-		 * register (a textured sprite, texel coordinates) by hand. */
-		need(3 + TILE_QW * 64);
-		u64 *p = ad(1);
-		AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+		need(1 + TILE_QW * 32);
 		run_tag = sp;
-		sp[1] = (u64)GIF_REG_TEX0 | ((u64)GIF_REG_RGBAQ << 4) | ((u64)GIF_REG_UV << 8) |
-			((u64)GIF_REG_XYZ2 << 12) | ((u64)GIF_REG_UV << 16) | ((u64)GIF_REG_XYZ2 << 20);
+		run_nreg = TILE_REGS;
+		sp[1] = (u64)GIF_REG_UV | ((u64)GIF_REG_XYZ2 << 4) | ((u64)GIF_REG_UV << 8) | ((u64)GIF_REG_XYZ2 << 12);
 		sp += 2;
 		run_count = 0;
 	}
-	memcpy(sp, t.r, sizeof(t.r));
+	sp[0] = uv0;
+	sp[1] = xyz0;
+	sp[2] = uv1;
+	sp[3] = xyz1;
 	sp += TILE_REGS;
 	if (++run_count == 0x7FFF || sp > send_limit)
 		run_close();
@@ -728,7 +779,10 @@ void S9xGSOBJEnd(void)
 		return;
 	set_ztest(ZTST_ALWAYS);
 	for (unsigned i = obj_count; i-- > 0;)
-		tile_emit(obj_recs[i]);
+	{
+		const TileRec &t = obj_recs[i];
+		tile_emit(t.tex0, t.rgbaq, t.r[0], t.r[1], t.r[2], t.r[3]);
+	}
 	run_close();
 }
 
@@ -760,7 +814,8 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 
 	/* Texel range, 12.4 fixed with the usual half-texel bias; flips run
 	 * the coordinates backwards. */
-	int tx = tile_x(a, n), ty = tile_y(a, n);
+	int tx, ty;
+	tile_xy(a, n, tx, ty);
 	int u0, u1, v0, v1;
 	if (Tile & H_FLIP)
 	{
@@ -793,29 +848,36 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 	else
 		cbp = (vram->clut[2 + ((base >> 6) & 1)] >> 6) + ((base >> 2) & 15);
 
-	TileRec t;
-	t.r[0] = a.tex0 | ((u64)cbp << 37);
+	u64 tex0 = a.tex0 | ((u64)cbp << 37);
 	/* Vertex colour: 0x80 = texture unchanged, 0 = black (colour window).
 	 * Vertex alpha: 0x80 leaves the texel's alpha alone, and so sets the
 	 * frame buffer's alpha bit = "colour math applies here"; 0x40 clears
 	 * it but still passes the alpha test. */
 	unsigned c = GFX.ClipColors ? 0 : 0x808080;
 	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
-	t.r[1] = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
-	t.r[2] = GS_SET_UV(u0, v0);
-	t.r[3] = xyz(x, y, GFX.Z2);
-	t.r[4] = GS_SET_UV(u1, v1);
-	t.r[5] = xyz(x + (int)Width, y + (int)LineCount, GFX.Z2);
+	u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+	u64 uv0 = GS_SET_UV(u0, v0);
+	u64 xyz0 = xyz(x, y, GFX.Z2);
+	u64 uv1 = GS_SET_UV(u1, v1);
+	u64 xyz1 = xyz(x + (int)Width, y + (int)LineCount, GFX.Z2);
 	ps2_gs_stats.tiles++;
 
 	if (in_obj)
 	{
 		if (obj_count < OBJ_MAX)
-			obj_recs[obj_count++] = t;
+		{
+			TileRec &t = obj_recs[obj_count++];
+			t.tex0 = tex0;
+			t.rgbaq = rgbaq;
+			t.r[0] = uv0;
+			t.r[1] = xyz0;
+			t.r[2] = uv1;
+			t.r[3] = xyz1;
+		}
 		return;
 	}
 	set_ztest(ZTST_GREATER);
-	tile_emit(t);
+	tile_emit(tex0, rgbaq, uv0, xyz0, uv1, xyz1);
 }
 
 static void gs_tile_nomath(uint32 Tile, uint32 Offset, uint32 StartLine, uint32 LineCount)
@@ -878,18 +940,33 @@ static void m7_inside(int c0, int d, int n, int &i0, int &i1)
 		i1 = i0;
 }
 
-static void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t0, float s1, float t1)
+static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t0, float s1, float t1)
 {
-	u64 *p = ad(9);
-	AD(p, GS_SET_PRIM(4, 0, 1, 0, 0, 0, 0, 0, 0), GS_REG_PRIM); /* triangle strip, textured, ST */
-	AD(p, st(s0, t0), GS_REG_ST);
-	AD(p, xyz(x0, y, z), GS_REG_XYZ2);
-	AD(p, st(s1, t1), GS_REG_ST);
-	AD(p, xyz(x1, y, z), GS_REG_XYZ2);
-	AD(p, st(s0, t0), GS_REG_ST);
-	AD(p, xyz(x0, y + 1, z), GS_REG_XYZ2);
-	AD(p, st(s1, t1), GS_REG_ST);
-	AD(p, xyz(x1, y + 1, z), GS_REG_XYZ2);
+	/* Triangle strip: XYZ3 for vertices 0 & 1 (no kick, starts a fresh
+	 * strip cleanly without re-emitting PRIM), XYZ2 for vertices 2 & 3. */
+	if (!run_tag)
+	{
+		need(1 + M7_QW * 16);
+		run_tag = sp;
+		run_nreg = M7_REGS;
+		sp[1] = (u64)GIF_REG_ST | ((u64)GIF_REG_XYZ3 << 4) | ((u64)GIF_REG_ST << 8) | ((u64)GIF_REG_XYZ3 << 12) |
+			((u64)GIF_REG_ST << 16) | ((u64)GIF_REG_XYZ2 << 20) | ((u64)GIF_REG_ST << 24) |
+			((u64)GIF_REG_XYZ2 << 28);
+		sp += 2;
+		run_count = 0;
+	}
+	u64 st0 = st(s0, t0), st1 = st(s1, t1);
+	sp[0] = st0;
+	sp[1] = xyz(x0, y, z);
+	sp[2] = st1;
+	sp[3] = xyz(x1, y, z);
+	sp[4] = st0;
+	sp[5] = xyz(x0, y + 1, z);
+	sp[6] = st1;
+	sp[7] = xyz(x1, y + 1, z);
+	sp += M7_REGS;
+	if (++run_count == 0x7FFF || sp > send_limit)
+		run_close();
 }
 
 void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
@@ -905,12 +982,14 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 	const int n = (int)(Right - Left);
 
 	/* Map texture; coordinates wrap (they are kept inside the map by hand
-	 * in the other repeat modes). Q = 1. */
-	u64 *p = ad(3);
+	 * in the other repeat modes). Q = 1. Set PRIM once for all strips. */
+	stream_invalidate_state();
+	u64 *p = ad(4);
 	AD(p, GS_SET_TEX0(vram->m7 >> 6, 1024 / 64, GS_PSM_8, 10, 10, 1, 0, vram->clut[1] >> 6, GS_PSM_16, 0, 0, 1),
 	   GS_REG_TEX0);
 	AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
 	AD(p, (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32), GS_REG_RGBAQ);
+	AD(p, GS_SET_PRIM(4, 0, 1, 0, 0, 0, 0, 0, 0), GS_REG_PRIM); /* triangle strip, textured, ST */
 	bool on_map_texture = true;
 
 	struct SLineMatrixData *l = &LineMatrixData[GFX.StartY];
@@ -1175,6 +1254,7 @@ static void band_math(void)
 	/* The sub screen as a texture: its pixels where a sub layer drew
 	 * (alpha set), the fixed colour elsewhere. Halving applies only to
 	 * real sub-screen pixels. */
+	stream_invalidate_state();
 	p = ad(2);
 	AD(p, GS_SET_TEX0(vram->sub >> 6, 512 / 64, GS_PSM_16, 9, 8, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
 	AD(p, 0, GS_REG_TEXFLUSH);
@@ -1249,13 +1329,111 @@ void S9xGSBandPause(bool8 pause)
 
 /* ---- frames --------------------------------------------------------- */
 
-/* Overlay text (profiler, frame rate, core messages) is drawn into
- * GFX.Screen, which a GS frame does not otherwise use: the strips it can
- * appear in are cleared when the frame starts and laid over the picture
- * at the end, black being transparent. */
-#define OVERLAY_TOP 104
-#define OVERLAY_BOTTOM 40
+/* Core overlay text (FPS counter, core messages) is drawn into the
+ * bottom strip of GFX.Screen; clear and composite only when active.
+ * Profiler text is drawn directly as GS sprites (ps2_gs_overlay_text)
+ * from a 4bpp font texture cached in the unused bottom of atlas4. */
+#define OVERLAY_BOTTOM 56
+#define FONT_ATLAS_Y 384
+#define FONT_ROWS (14 * 9) /* 126 */
 static bool frame_overlay = false;
+static bool font_valid = false;
+static bool gs_overlay_ready = false;
+
+static void font_upload(void)
+{
+	/* 16-entry CLUT in an unused block of vram->clut[1] (blocks 0..3 hold
+	 * the 16x16 8bpp palette; block 8 is free). */
+	uint16 pal[16] = { 0 };
+	pal[1] = 0x8000;                                      /* black outline */
+	pal[2] = (uint16)(BUILD_PIXEL(31, 31, 0) | 0x8000);   /* yellow glyph */
+	memcpy(image((vram->clut[1] >> 6) + 8, 1, GS_PSM_16, 0, 0, 8, 2, 32), pal, 32);
+
+	/* 128 x 126 4bpp font sheet at (0, FONT_ATLAS_Y) in atlas4 (512 x 512;
+	 * SNES 4bpp tiles only reach y = 271). */
+	uint8 *dst = (uint8 *)image(vram->atlas4 >> 6, 512 / 64, GS_PSM_4, 0, FONT_ATLAS_Y, 128, FONT_ROWS,
+				    128 * FONT_ROWS / 2);
+	for (int y = 0; y < FONT_ROWS; y++)
+	{
+		const char *row = ps2_menu_font_row(y);
+		uint8 *o = dst + y * 64;
+		for (int x = 0; x < 128; x += 2)
+		{
+			uint8 a = row[x] == '#' ? 2 : (row[x] == '.' ? 1 : 0);
+			uint8 b = row[x + 1] == '#' ? 2 : (row[x + 1] == '.' ? 1 : 0);
+			o[x >> 1] = (uint8)(a | (b << 4));
+		}
+	}
+	u64 *p = ad(1);
+	AD(p, 0, GS_REG_TEXFLUSH);
+	font_valid = true;
+}
+
+static bool frame_is_gs = false;
+
+bool ps2_gs_frame_active(void)
+{
+	return frame_is_gs;
+}
+
+void ps2_gs_overlay_text(int x, int y, const char *s, int width, int height)
+{
+	if (!frame_is_gs || !vram || !s)
+		return;
+	if (!font_valid)
+		font_upload();
+	if (!gs_overlay_ready)
+	{
+		stream_invalidate_state();
+		u64 *p = ad(10);
+		AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+		AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+		AD(p, GS_SET_XYOFFSET(2048 << 4, 2048 << 4), GS_REG_XYOFFSET);
+		AD(p, GS_SET_SCISSOR(0, width - 1, 0, height - 1), GS_REG_SCISSOR);
+		AD(p, GS_SET_TEXA(0, 0, 0x80), GS_REG_TEXA);
+		AD(p, GS_SET_TEX1(1, 0, 0, 0, 0, 0, 0), GS_REG_TEX1);
+		AD(p, GS_SET_TEST(1, 6, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+		AD(p, GS_SET_TEX0(vram->atlas4 >> 6, 512 / 64, GS_PSM_4, 9, 9, 1, 0, (vram->clut[1] >> 6) + 8,
+				  GS_PSM_16, 0, 0, 1),
+		   GS_REG_TEX0);
+		AD(p, (u64)0x808080 | ((u64)0x80 << 24) | ((u64)0x3f800000 << 32), GS_REG_RGBAQ);
+		AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+		z_test = -1;
+		gs_overlay_ready = true;
+	}
+
+	for (int i = 0; s[i]; i++)
+	{
+		int x0 = x + i * 8;
+		if (x0 + 8 > width || y + 9 > height)
+			break;
+		unsigned char ch = (unsigned char)s[i];
+		if (ch == ' ')
+			continue;
+		if (ch < 32 || ch > 32 + 14 * 16 - 1)
+			ch = '?';
+		int gi = ch - 32;
+		int u0 = ((gi & 15) * 8) * 16 + 8;
+		int v0 = (FONT_ATLAS_Y + (gi >> 4) * 9) * 16 + 8;
+		if (!run_tag)
+		{
+			need(1 + TILE_QW * 32);
+			run_tag = sp;
+			run_nreg = TILE_REGS;
+			sp[1] = (u64)GIF_REG_UV | ((u64)GIF_REG_XYZ2 << 4) | ((u64)GIF_REG_UV << 8) |
+				((u64)GIF_REG_XYZ2 << 12);
+			sp += 2;
+			run_count = 0;
+		}
+		sp[0] = GS_SET_UV(u0, v0);
+		sp[1] = xyz(x0, y, 0);
+		sp[2] = GS_SET_UV(u0 + 8 * 16, v0 + 9 * 16);
+		sp[3] = xyz(x0 + 8, y + 9, 0);
+		sp += TILE_REGS;
+		if (++run_count == 0x7FFF || sp > send_limit)
+			run_close();
+	}
+}
 
 static void overlay_clear(int y0, int y1)
 {
@@ -1334,14 +1512,16 @@ void ps2_gs_frame_begin(bool overlay)
 	ps2_gs_stats.cmp_pixels = cmp_pixels;
 	ps2_gs_stats.cmp_frames = cmp_frames;
 	frame_overlay = frame_open && overlay;
+	gs_overlay_ready = false;
 	if (frame_open)
 	{
 		atlas_setup();
 		stream_begin();
+		stream_invalidate_state();
 		if (frame_overlay)
 		{
-			overlay_clear(0, OVERLAY_TOP);
-			overlay_clear(PPU.ScreenHeight - OVERLAY_BOTTOM, PPU.ScreenHeight);
+			int y0 = PPU.ScreenHeight > OVERLAY_BOTTOM ? PPU.ScreenHeight - OVERLAY_BOTTOM : 0;
+			overlay_clear(y0, PPU.ScreenHeight);
 		}
 	}
 }
@@ -1474,8 +1654,6 @@ static void picture_crc(int height)
 	}
 }
 
-static bool frame_is_gs = false;
-
 bool ps2_gs_frame_picture(int width, int height)
 {
 	frame_is_gs = false;
@@ -1500,11 +1678,12 @@ void ps2_gs_frame_end(int width, int height)
 	if (!frame_is_gs)
 		return;
 	frame_is_gs = false;
+	gs_overlay_ready = false;
+	run_close();
 	if (frame_overlay)
 	{
-		overlay_strip(0, OVERLAY_TOP < height ? OVERLAY_TOP : height);
-		if (height > OVERLAY_TOP + OVERLAY_BOTTOM)
-			overlay_strip(height - OVERLAY_BOTTOM, height);
+		int y0 = height > OVERLAY_BOTTOM ? height - OVERLAY_BOTTOM : 0;
+		overlay_strip(y0, height);
 	}
 
 	/* The frame's last commands present it (ps2_video.cpp). */
@@ -1516,6 +1695,7 @@ void ps2_gs_frame_end(int width, int height)
 	sp += qw * 2;
 	/* (they leave their own drawing state behind) */
 	z_test = -1;
+	stream_invalidate_state();
 
 	stream_send();
 	ps2_video_present_sent();
@@ -1529,17 +1709,31 @@ void ps2_gs_reset(void)
 	memset(S9xGSTileValid8, 0, sizeof(S9xGSTileValid8));
 	clut_valid = false;
 	m7_valid = false;
+	font_valid = false;
 }
 
 void ps2_gs_enable(bool on)
 {
 	if (on && !stream[0])
 	{
-		stream[0] = (u64 *)memalign(64, STREAM_QW * 16);
-		stream[1] = (u64 *)memalign(64, STREAM_QW * 16);
+		stream_phys[0] = (u64 *)memalign(64, STREAM_QW * 16);
+		stream_phys[1] = (u64 *)memalign(64, STREAM_QW * 16);
 		obj_recs = (TileRec *)memalign(64, OBJ_MAX * sizeof(TileRec));
-		if (!stream[0] || !stream[1] || !obj_recs)
+		if (!stream_phys[0] || !stream_phys[1] || !obj_recs)
 			on = false;
+		else
+		{
+#ifdef _MIPS_ARCH_R5900
+			/* Flush any dirty D-cache lines covering the new buffers
+			 * before ever writing to them through the UCAB alias. */
+			FlushCache(0);
+			stream[0] = (u64 *)((u32)stream_phys[0] | 0x30000000u);
+			stream[1] = (u64 *)((u32)stream_phys[1] | 0x30000000u);
+#else
+			stream[0] = stream_phys[0];
+			stream[1] = stream_phys[1];
+#endif
+		}
 	}
 	ps2_video_set_gs_layout(on ? 1 : 0);
 	enabled = on && ps2_video_gs_vram() != NULL;

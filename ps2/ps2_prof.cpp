@@ -13,6 +13,7 @@
 
 #include "ps2_prof.h"
 #include "ps2_menu.h"
+#include "ps2_gs.h"
 #include "ps2_net.h"
 #include "ps2_idle.h"
 #include "ps2_config.h"
@@ -418,6 +419,12 @@ void ps2_prof_overlay(unsigned short *screen, int pitch, int width, int height)
 		return;
 
 	/* Below the top overscan, 8x10 font, 32 columns fit a 256-wide frame. */
+	if (ps2_gs_frame_active())
+	{
+		for (int i = 0; i < 4; i++)
+			ps2_gs_overlay_text(4, 16 + i * 10, lines[i], width, height);
+		return;
+	}
 	for (int i = 0; i < 4; i++)
 		ps2_menu_overlay_text(4, 16 + i * 10, lines[i], width, height);
 }
