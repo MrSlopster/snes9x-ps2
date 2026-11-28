@@ -29,6 +29,9 @@ struct SimVoice
 };
 static SimVoice voices[SNESSPU_VOICES];
 static int mvol_l, mvol_r, non, pmon, noise_clk;
+static int evol_l, evol_r, eon, echo_wr, echo_delay_samples, echo_fb;
+static int16_t echo_ring[16384][2];
+static int echo_pos;
 static int noise_level, noise_timer;
 static std::vector<snesspu_event> pending;
 static size_t pending_pos;
@@ -141,7 +144,29 @@ static void apply(const snesspu_event &e)
 			voices[i].env = 0;
 			voices[i].vol_l = voices[i].vol_r = 0;
 		}
+		evol_l = evol_r = eon = echo_wr = 0;
+		memset(echo_ring, 0, sizeof(echo_ring));
+		echo_pos = 0;
 		break;
+	case SNESSPU_EV_EVOLL:
+		evol_l = sext15(e.value);
+		break;
+	case SNESSPU_EV_EVOLR:
+		evol_r = sext15(e.value);
+		break;
+	case SNESSPU_EV_EON:
+		eon = e.value & 0xFF;
+		break;
+	case SNESSPU_EV_ECHO_CFG:
+	{
+		int edl = (e.value >> 8) & 0x0F;
+		echo_delay_samples = edl ? (edl * 768) : 4; /* 16 ms @ 48 kHz = 768 samples */
+		if (echo_delay_samples > 16000)
+			echo_delay_samples = 16000;
+		echo_fb = (int8_t)(e.value & 0xFF);
+		echo_wr = e.voice != 0;
+		break;
+	}
 	}
 }
 
@@ -158,7 +183,7 @@ static void render_one(int16_t *lr)
 			noise_timer += 0x20000 >> (noise_clk >> 2);
 	}
 
-	int l = 0, r = 0, prev_out = 0;
+	int l = 0, r = 0, el = 0, er = 0, prev_out = 0;
 	for (int i = 0; i < SNESSPU_VOICES; i++)
 	{
 		SimVoice &v = voices[i];
@@ -193,11 +218,30 @@ static void render_one(int16_t *lr)
 		}
 		s = (s * v.env) >> 15;
 		v.out = prev_out = s;
-		l += (s * v.vol_l) >> 14;
-		r += (s * v.vol_r) >> 14;
+		int vl = (s * v.vol_l) >> 14;
+		int vr = (s * v.vol_r) >> 14;
+		l += vl;
+		r += vr;
+		if (eon & (1 << i))
+		{
+			el += vl;
+			er += vr;
+		}
 	}
-	lr[0] = (int16_t)clamp16((clamp16(l) * mvol_l) >> 14);
-	lr[1] = (int16_t)clamp16((clamp16(r) * mvol_r) >> 14);
+	int dlen = echo_delay_samples > 0 ? echo_delay_samples : 768;
+	int rd_idx = (echo_pos + 16384 - dlen) & 16383;
+	int echo_in_l = echo_ring[rd_idx][0];
+	int echo_in_r = echo_ring[rd_idx][1];
+	if (echo_wr)
+	{
+		echo_ring[echo_pos][0] = (int16_t)clamp16(el + ((echo_in_l * echo_fb) >> 7));
+		echo_ring[echo_pos][1] = (int16_t)clamp16(er + ((echo_in_r * echo_fb) >> 7));
+	}
+	echo_pos = (echo_pos + 1) & 16383;
+	int out_l = ((clamp16(l) * mvol_l) >> 14) + ((echo_in_l * evol_l) >> 14);
+	int out_r = ((clamp16(r) * mvol_r) >> 14) + ((echo_in_r * evol_r) >> 14);
+	lr[0] = (int16_t)clamp16(out_l);
+	lr[1] = (int16_t)clamp16(out_r);
 }
 
 static void wav_header(unsigned frames)

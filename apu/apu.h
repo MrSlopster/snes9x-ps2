@@ -35,6 +35,7 @@ struct S9xFastSoundSink
 	void (*key_off) (unsigned time, int voice);
 	void (*voice) (unsigned time, int voice, int vol_l, int vol_r, int pitch);
 	void (*global) (unsigned time, int mvol_l, int mvol_r, int flg, int non, int pmon);
+	void (*echo) (unsigned time, int evol_l, int evol_r, int efb, int edl, int eon, int flg_ec);
 };
 void S9xAPUSetFastSound (const S9xFastSoundSink *);
 /* Catches the sound unit up to the CPU; returns its time in 32 kHz samples. */

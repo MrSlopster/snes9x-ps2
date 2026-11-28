@@ -1,9 +1,9 @@
-/* snesspu.irx - plays the SNES sound unit's eight voices on SPU2 hardware
- * voices (core 1, voices 0-7), driven by timestamped events from the
- * emulator on the EE. See snesspu.h for the protocol.
+/* snesspu.irx - plays the SNES sound unit's eight voices and echo on SPU2
+ * hardware (core 1, voices 0-7 + hardware echo engine), and offloads SNES
+ * BRR -> SPU2 ADPCM sample transcoding onto the IOP R3000A. See snesspu.h.
  *
- * Two threads: the RPC server takes sample uploads (DMA into SPU2 RAM)
- * and queues events; a 1 ms ticker applies the events whose time has
+ * Two threads: the RPC server transcodes/uploads sample data (DMA into SPU2
+ * RAM) and queues events; a 1 ms ticker applies the events whose time has
  * come. libsd must be loaded and initialised (audsrv does both). */
 
 #include <irx.h>
@@ -18,7 +18,7 @@
 
 #include "snesspu.h"
 
-IRX_ID("snesspu", 1, 0);
+IRX_ID("snesspu", 1, 1);
 
 #define CORE 1 /* SPU2 core 1: the one whose output is the final mix */
 #define TICK_USEC 1000
@@ -48,18 +48,61 @@ static unsigned int koff_deferred;
 
 /* Core attribute register. libsd's sceSdSetCoreAttr(SD_CORE_NOISE_CLK)
  * subtracts where it should mask and clears the output-enable and
- * external-input bits on the way (silence on real hardware), so the noise
- * clock field is written here instead. */
+ * external-input bits on the way (silence on real hardware), so noise
+ * clock and effect-enable fields are managed directly here. */
 #define CORE_ATTR ((volatile u16 *)(0xBF90019A + (CORE << 10)))
 #define ATTR_ON 0x8000
 #define ATTR_UNMUTE 0x4000
 #define ATTR_NOISE_CLK 0x3F00
+#define ATTR_EFFECT_EN 0x0080
 #define ATTR_EX_INPUT 0x0001
+
+static unsigned int cur_noise_clk = 0;
+static unsigned int cur_effect_en = 0;
+static int cur_echo_delay = -1;
+static int cur_echo_fb = -1;
+
+static void sync_core_attr(void)
+{
+	u16 keep = *CORE_ATTR & ~(ATTR_NOISE_CLK | ATTR_EFFECT_EN);
+	*CORE_ATTR = keep | ATTR_ON | ATTR_UNMUTE | ATTR_EX_INPUT |
+		     ((cur_noise_clk & 0x3F) << 8) | (cur_effect_en ? ATTR_EFFECT_EN : 0);
+}
 
 static void set_noise_clock(unsigned int clk)
 {
-	/* (the low bits 4-5 are the transfer mode libsd manages) */
-	*CORE_ATTR = (*CORE_ATTR & ~ATTR_NOISE_CLK) | ATTR_ON | ATTR_UNMUTE | ATTR_EX_INPUT | ((clk & 0x3F) << 8);
+	cur_noise_clk = clk & 0x3F;
+	sync_core_attr();
+}
+
+static void set_echo_cfg(int write_en, int edl, int efb_s8)
+{
+	/* Map SNES EDL (0..15 -> 0..240 ms) to SPU2 ECHO delay (0..127 -> 0..256 ms)
+	 * and signed EFB (-128..127) to SPU2 ECHO feedback (0..127). */
+	int delay = (edl & 0x0F) * 8;
+	int fb = efb_s8 < 0 ? -efb_s8 : efb_s8;
+	if (delay < 1)
+		delay = 1;
+	if (fb > 127)
+		fb = 127;
+
+	if (delay != cur_echo_delay || fb != cur_echo_fb)
+	{
+		sceSdEffectAttr eff;
+		memset(&eff, 0, sizeof(eff));
+		eff.core = CORE;
+		eff.mode = SD_EFFECT_MODE_ECHO;
+		eff.depth_L = 0;
+		eff.depth_R = 0;
+		eff.delay = delay;
+		eff.feedback = fb;
+		sceSdSetAddr(CORE | SD_ADDR_EEA, SNESSPU_ECHO_EEA);
+		sceSdSetEffectAttr(CORE, &eff);
+		cur_echo_delay = delay;
+		cur_echo_fb = fb;
+	}
+	cur_effect_en = write_en ? 1 : 0;
+	sync_core_attr();
 }
 
 static unsigned int now_usec(void)
@@ -68,7 +111,7 @@ static unsigned int now_usec(void)
 	u32 sec, usec;
 	GetSystemTime(&c);
 	SysClock2USec(&c, &sec, &usec);
-	return sec * 1000000u + usec; /* wraps; only differences are used */
+	return sec * 1000000u + usec;
 }
 
 static void all_off(void)
@@ -82,26 +125,47 @@ static void all_off(void)
 	}
 	sceSdSetSwitch(CORE | SD_SWITCH_NON, 0);
 	sceSdSetSwitch(CORE | SD_SWITCH_PMON, 0);
+	sceSdSetSwitch(CORE | SD_SWITCH_VMIXEL, 0);
+	sceSdSetSwitch(CORE | SD_SWITCH_VMIXER, 0);
+	sceSdSetParam(CORE | SD_PARAM_EVOLL, 0);
+	sceSdSetParam(CORE | SD_PARAM_EVOLR, 0);
+	cur_effect_en = 0;
+	sync_core_attr();
 	koff_deferred = 0;
 }
 
 static void setup_voices(void)
 {
 	int v;
+	sceSdEffectAttr eff;
+
+	/* Reserve top of 2 MB SPU2 RAM for Core 1 hardware echo and clear once. */
+	sceSdSetAddr(CORE | SD_ADDR_EEA, SNESSPU_ECHO_EEA);
+	memset(&eff, 0, sizeof(eff));
+	eff.core = CORE;
+	eff.mode = SD_EFFECT_MODE_ECHO | SD_EFFECT_MODE_CLEAR;
+	eff.delay = 8;
+	eff.feedback = 0;
+	sceSdSetEffectAttr(CORE, &eff);
+	cur_echo_delay = 8;
+	cur_echo_fb = 0;
+
+	/* Enable Core 1 voice wet L/R mix (MSNDEL | MSNDER = 0x0300) without
+	 * disturbing Core 0 external passthrough or dry voice bits. */
+	sceSdSetParam(CORE | SD_PARAM_MMIX, sceSdGetParam(CORE | SD_PARAM_MMIX) | 0x0300);
+
 	for (v = 0; v < SNESSPU_VOICES; v++)
 	{
 		sceSdSetParam(CORE | (v << 1) | SD_VPARAM_ADSR1, SNESSPU_ADSR1);
 		sceSdSetParam(CORE | (v << 1) | SD_VPARAM_ADSR2, SNESSPU_ADSR2);
 		sceSdSetParam(CORE | (v << 1) | SD_VPARAM_PITCH, 0);
 	}
-	set_noise_clock(0);
+	cur_noise_clk = 0;
+	cur_effect_en = 0;
+	sync_core_attr();
 	all_off();
 }
 
-/* Apply everything due. Key-ons and key-offs of one tick go to the chip
- * together: a key-off followed by a key-on of the same voice is just the
- * key-on (it restarts the voice); a key-off after a key-on waits for the
- * next tick so the note is not lost. */
 static void apply_due(void)
 {
 	unsigned int kon = 0, koff = koff_deferred;
@@ -158,6 +222,19 @@ static void apply_due(void)
 			all_off();
 			kon = koff = 0;
 			break;
+		case SNESSPU_EV_EVOLL:
+			sceSdSetParam(CORE | SD_PARAM_EVOLL, e->value);
+			break;
+		case SNESSPU_EV_EVOLR:
+			sceSdSetParam(CORE | SD_PARAM_EVOLR, e->value);
+			break;
+		case SNESSPU_EV_EON:
+			sceSdSetSwitch(CORE | SD_SWITCH_VMIXEL, e->value & 0xFF);
+			sceSdSetSwitch(CORE | SD_SWITCH_VMIXER, e->value & 0xFF);
+			break;
+		case SNESSPU_EV_ECHO_CFG:
+			set_echo_cfg(e->voice != 0, (e->value >> 8) & 0x0F, (s8)(e->value & 0xFF));
+			break;
 		}
 		q_read++;
 		st.events_applied++;
@@ -197,9 +274,6 @@ static void ticker(void *arg)
 		if (dt > 100000)
 			dt = 100000;
 
-		/* 32 samples per millisecond of real time, but never past what
-		 * the emulator has produced: when it runs slow the music slows
-		 * with it instead of running out of events. */
 		frac += dt * 32;
 		adv = frac / 1000;
 		frac -= adv * 1000;
@@ -223,16 +297,13 @@ static void take_events(const snesspu_batch *b, const snesspu_event *ev)
 		if (q_write - q_read >= QUEUE_SIZE)
 		{
 			st.events_dropped += count - i;
-			break; /* full: the ticker is not keeping up; drop */
+			break;
 		}
 		st.events_in++;
 		queue[q_write & (QUEUE_SIZE - 1)] = ev[i];
 		q_write++;
 	}
 
-	/* Keep the play position SNESSPU_DELAY behind the emulator. Small
-	 * errors (the two clocks drifting, the emulator's frame pacing) are
-	 * steered out; a large one means a pause or a time jump. */
 	newest = b->now;
 	err = (int)((b->now - SNESSPU_DELAY) - play_pos);
 	if (!clock_valid || err > SNESSPU_DELAY || err < -2 * SNESSPU_DELAY)
@@ -251,10 +322,308 @@ static int upload(const snesspu_upload *u, u8 *data)
 		return -1;
 	if (sceSdVoiceTrans(0, SD_TRANS_WRITE | SD_TRANS_MODE_DMA, data, (u32 *)u->addr, u->size) < 0)
 		return -2;
-	sceSdVoiceTransStatus(0, 1); /* wait */
+	sceSdVoiceTransStatus(0, 1);
 	memcpy(last_upload_head, data, 64);
 	last_upload_addr = u->addr;
 	return 0;
+}
+
+/* ---- IOP R3000A BRR -> SPU2 ADPCM Hardware Offload ------------------ */
+
+#define SPU_BLOCK_SAMPLES 28
+#define SPU_BLOCK_BYTES 16
+#define SPU_FLAG_END 0x01
+#define SPU_FLAG_REPEAT 0x02
+#define SPU_FLAG_START 0x04
+#define LOOP_COPY_BUDGET 96
+#define LOOP_MAX_COPIES 12
+
+static const int spu_f0[5] = { 0, 60, 115, 98, 122 };
+static const int spu_f1[5] = { 0, 0, -52, -55, -60 };
+
+static s16 iop_pcm_lead[SNESSPU_BRR_MAX_BLOCKS * 16 + SPU_BLOCK_SAMPLES];
+static s16 iop_pcm_loop[SNESSPU_BRR_MAX_BLOCKS * 16];
+static s16 iop_pcm_body[SNESSPU_BRR_MAX_BODY];
+static u8 iop_adpcm_out[SNESSPU_UPLOAD_MAX] __attribute__((aligned(64)));
+static int copy_s1[LOOP_MAX_COPIES], copy_s2[LOOP_MAX_COPIES];
+static u8 copy_buf[LOOP_COPY_BUDGET * SPU_BLOCK_BYTES];
+
+static int iop_clamp16(int s)
+{
+	return s < -32768 ? -32768 : (s > 32767 ? 32767 : s);
+}
+
+static void iop_brr_decode_block(const u8 *blk, int *p1_io, int *p2_io, s16 *out)
+{
+	int header = blk[0];
+	int shift = header >> 4;
+	int filter = header & 0x0C;
+	int p1 = *p1_io, p2 = *p2_io;
+	int i;
+
+	for (i = 0; i < 16; i++)
+	{
+		int byte = blk[1 + (i >> 1)];
+		int nyb = (i & 1) ? (byte & 0x0F) : (byte >> 4);
+		int s = (nyb ^ 8) - 8;
+		int q1, q2;
+
+		s = (s << shift) >> 1;
+		if (shift >= 0xD)
+			s = (s >> 25) << 11;
+
+		q1 = p1;
+		q2 = p2 >> 1;
+		if (filter >= 8)
+		{
+			s += q1;
+			s -= q2;
+			if (filter == 8)
+			{
+				s += q2 >> 4;
+				s += (q1 * -3) >> 6;
+			}
+			else
+			{
+				s += (q1 * -13) >> 7;
+				s += (q2 * 3) >> 4;
+			}
+		}
+		else if (filter)
+		{
+			s += q1 >> 1;
+			s += (-q1) >> 5;
+		}
+
+		s = iop_clamp16(s);
+		s = (s16)(s * 2);
+		out[i] = (s16)s;
+		p2 = p1;
+		p1 = s;
+	}
+	*p1_io = p1;
+	*p2_io = p2;
+}
+
+static int iop_guess_shift(const s16 *in, int filter, int s1, int s2)
+{
+	int max_res = 0, i, shift;
+	for (i = 0; i < SPU_BLOCK_SAMPLES; i++)
+	{
+		int pred = (s1 * spu_f0[filter] + s2 * spu_f1[filter] + 32) >> 6;
+		int res = in[i] - pred;
+		if (res < 0)
+			res = -res;
+		if (res > max_res)
+			max_res = res;
+		s2 = s1;
+		s1 = in[i];
+	}
+	shift = 12;
+	while (shift > 0 && (max_res >> (12 - shift)) > 7)
+		shift--;
+	return shift;
+}
+
+static void iop_encode_block(const s16 *in, int filter, int shift, int s1, int s2, u8 *blk, int *out_s1,
+			     int *out_s2, unsigned int *out_err_hi, unsigned int *out_err_lo)
+{
+	unsigned int err_hi = 0, err_lo = 0;
+	int step = 1 << (12 - shift);
+	int i;
+	memset(blk, 0, SPU_BLOCK_BYTES);
+	blk[0] = (u8)((filter << 4) | shift);
+	for (i = 0; i < SPU_BLOCK_SAMPLES; i++)
+	{
+		int pred = (s1 * spu_f0[filter] + s2 * spu_f1[filter] + 32) >> 6;
+		int res = in[i] - pred;
+		int ares = res < 0 ? -res : res;
+		int mag = (ares + (step >> 1)) >> (12 - shift);
+		int code = res >= 0 ? mag : -mag;
+		int s, d;
+		unsigned int ad, sq;
+		if (code > 7)
+			code = 7;
+		if (code < -8)
+			code = -8;
+		s = iop_clamp16(pred + code * step);
+		d = in[i] - s;
+		ad = (unsigned int)(d < 0 ? -d : d);
+		sq = ad * ad;
+		err_lo += sq;
+		if (err_lo < sq)
+			err_hi++;
+		blk[2 + (i >> 1)] |= (u8)((code & 0x0F) << ((i & 1) ? 4 : 0));
+		s2 = s1;
+		s1 = s;
+	}
+	*out_s1 = s1;
+	*out_s2 = s2;
+	*out_err_hi = err_hi;
+	*out_err_lo = err_lo;
+}
+
+static void iop_encode_blocks(const s16 *pcm, unsigned int count, int *s1_io, int *s2_io, u8 *dst, int pcm_first_block)
+{
+	int s1 = *s1_io, s2 = *s2_io;
+	unsigned int b;
+	for (b = 0; b < count; b++)
+	{
+		const s16 *in = pcm + b * SPU_BLOCK_SAMPLES;
+		u8 best[SPU_BLOCK_BYTES], trial[SPU_BLOCK_BYTES];
+		unsigned int best_hi = 0xFFFFFFFFu, best_lo = 0xFFFFFFFFu;
+		int best_s1 = 0, best_s2 = 0;
+		int filters = (pcm_first_block && b == 0) ? 1 : 5;
+		int f;
+		memset(best, 0, sizeof(best));
+		for (f = 0; f < filters && (best_hi | best_lo); f++)
+		{
+			int guess = iop_guess_shift(in, f, s1, s2);
+			int shift;
+			for (shift = guess; shift >= 0 && shift >= guess - 1; shift--)
+			{
+				int o1, o2;
+				unsigned int e_hi, e_lo;
+				iop_encode_block(in, f, shift, s1, s2, trial, &o1, &o2, &e_hi, &e_lo);
+				if (e_hi < best_hi || (e_hi == best_hi && e_lo < best_lo))
+				{
+					best_hi = e_hi;
+					best_lo = e_lo;
+					best_s1 = o1;
+					best_s2 = o2;
+					memcpy(best, trial, SPU_BLOCK_BYTES);
+				}
+			}
+		}
+		memcpy(dst + b * SPU_BLOCK_BYTES, best, SPU_BLOCK_BYTES);
+		s1 = best_s1;
+		s2 = best_s2;
+	}
+	*s1_io = s1;
+	*s2_io = s2;
+}
+
+static int upload_brr(const snesspu_upload_brr *u, const u8 *brr)
+{
+	unsigned int total_brr = (unsigned int)u->n_lead + (unsigned int)u->n_loop;
+	int p1 = 0, p2 = 0, s1 = 0, s2 = 0;
+	unsigned int lead_len, out_bytes, dma_bytes, i;
+	snesspu_upload up;
+
+	if (u->n_lead == 0 || total_brr > SNESSPU_BRR_MAX_BLOCKS ||
+	    u->max_size == 0 || u->max_size > SNESSPU_UPLOAD_MAX || (u->max_size & 63) || (u->addr & 63) ||
+	    u->addr < SNESSPU_RAM_BASE || u->addr + u->max_size > SNESSPU_RAM_END)
+		return -1;
+
+	for (i = 0; i < u->n_lead; i++)
+		iop_brr_decode_block(brr + i * 9, &p1, &p2, iop_pcm_lead + i * 16);
+
+	if (u->n_loop == 0)
+	{
+		unsigned int blocks;
+		lead_len = (u->n_lead - 1u) * 16u;
+		if (lead_len == 0)
+		{
+			memset(iop_pcm_lead, 0, SPU_BLOCK_SAMPLES * sizeof(s16));
+			lead_len = SPU_BLOCK_SAMPLES;
+		}
+		else
+		{
+			while (lead_len % SPU_BLOCK_SAMPLES)
+				iop_pcm_lead[lead_len++] = 0;
+		}
+		blocks = lead_len / SPU_BLOCK_SAMPLES;
+		out_bytes = blocks * SPU_BLOCK_BYTES;
+		if (out_bytes > u->max_size)
+			return -3;
+		iop_encode_blocks(iop_pcm_lead, blocks, &s1, &s2, iop_adpcm_out, 0);
+		iop_adpcm_out[out_bytes - SPU_BLOCK_BYTES + 1] = SPU_FLAG_END;
+	}
+	else
+	{
+		unsigned int L = (unsigned int)u->n_loop * 16u;
+		unsigned int rot, reps = 1, body_len, body_blocks, lead_blocks;
+		unsigned int max_copies, num_copies = 0, loop_start_block = 0, total_blocks;
+		int cycle_from = -1;
+		const u8 *loop_brr = brr + (unsigned int)u->n_lead * 9u;
+
+		for (i = 0; i < u->n_loop; i++)
+			iop_brr_decode_block(loop_brr + i * 9, &p1, &p2, iop_pcm_loop + i * 16);
+
+		lead_len = (unsigned int)u->n_lead * 16u;
+		rot = (SPU_BLOCK_SAMPLES - (lead_len % SPU_BLOCK_SAMPLES)) % SPU_BLOCK_SAMPLES;
+		for (i = 0; i < rot; i++)
+			iop_pcm_lead[lead_len++] = iop_pcm_loop[i % L];
+		lead_blocks = lead_len / SPU_BLOCK_SAMPLES;
+
+		while ((L * reps) % SPU_BLOCK_SAMPLES)
+			reps++;
+		body_len = L * reps;
+		if (body_len > SNESSPU_BRR_MAX_BODY)
+			return -4;
+		for (i = 0; i < body_len; i++)
+			iop_pcm_body[i] = iop_pcm_loop[(rot + i) % L];
+		body_blocks = body_len / SPU_BLOCK_SAMPLES;
+
+		if (lead_blocks * SPU_BLOCK_BYTES > u->max_size)
+			return -3;
+		iop_encode_blocks(iop_pcm_lead, lead_blocks, &s1, &s2, iop_adpcm_out, 0);
+		out_bytes = lead_blocks * SPU_BLOCK_BYTES;
+
+		max_copies = LOOP_COPY_BUDGET / body_blocks;
+		if (max_copies > LOOP_MAX_COPIES)
+			max_copies = LOOP_MAX_COPIES;
+		if (max_copies < 1)
+			max_copies = 1;
+
+		for (;;)
+		{
+			unsigned int j;
+			for (j = 0; j < num_copies; j++)
+				if (copy_s1[j] == s1 && copy_s2[j] == s2)
+					cycle_from = (int)j;
+			if (cycle_from >= 0 || num_copies >= max_copies)
+				break;
+			copy_s1[num_copies] = s1;
+			copy_s2[num_copies] = s2;
+			iop_encode_blocks(iop_pcm_body, body_blocks, &s1, &s2,
+					  copy_buf + num_copies * body_blocks * SPU_BLOCK_BYTES, 0);
+			num_copies++;
+		}
+
+		if (cycle_from < 0)
+		{
+			num_copies = 1;
+			cycle_from = 0;
+			iop_encode_blocks(iop_pcm_body, body_blocks, &s1, &s2, copy_buf, 1);
+		}
+
+		if (out_bytes + num_copies * body_blocks * SPU_BLOCK_BYTES > u->max_size)
+			return -3;
+
+		for (i = 0; i < num_copies; i++)
+		{
+			unsigned int cbytes = body_blocks * SPU_BLOCK_BYTES;
+			if ((int)i == cycle_from)
+				loop_start_block = out_bytes / SPU_BLOCK_BYTES;
+			memcpy(iop_adpcm_out + out_bytes, copy_buf + i * cbytes, cbytes);
+			out_bytes += cbytes;
+		}
+
+		total_blocks = out_bytes / SPU_BLOCK_BYTES;
+		for (i = loop_start_block; i < total_blocks; i++)
+			iop_adpcm_out[i * SPU_BLOCK_BYTES + 1] = SPU_FLAG_REPEAT;
+		iop_adpcm_out[loop_start_block * SPU_BLOCK_BYTES + 1] |= SPU_FLAG_START;
+		iop_adpcm_out[(total_blocks - 1u) * SPU_BLOCK_BYTES + 1] |= SPU_FLAG_END;
+	}
+
+	dma_bytes = (out_bytes + 63u) & ~63u;
+	if (dma_bytes > out_bytes)
+		memset(iop_adpcm_out + out_bytes, 0, dma_bytes - out_bytes);
+
+	up.addr = u->addr;
+	up.size = dma_bytes;
+	return upload(&up, iop_adpcm_out);
 }
 
 static void fill_status(void)
@@ -270,7 +639,6 @@ static void fill_status(void)
 	st.nax[1] = sceSdGetAddr(CORE | (1 << 1) | SD_VADDR_NAX);
 	st.endx = sceSdGetSwitch(CORE | SD_SWITCH_ENDX);
 
-	/* Is the sample data really in SPU2 RAM? */
 	if (last_upload_addr)
 	{
 		memset(readback_buf, 0xEE, 64);
@@ -300,6 +668,19 @@ static void *rpc_command(int fno, void *buffer, int length)
 	case SNESSPU_CMD_UPLOAD:
 	{
 		int res = upload((const snesspu_upload *)buffer, (u8 *)buffer + sizeof(snesspu_upload));
+		if (res)
+		{
+			st.uploads_failed++;
+			st.last_upload_error = res;
+		}
+		else
+			st.uploads_ok++;
+		rpc_result[0] = (unsigned int)res;
+		break;
+	}
+	case SNESSPU_CMD_UPLOAD_BRR:
+	{
+		int res = upload_brr((const snesspu_upload_brr *)buffer, (const u8 *)buffer + sizeof(snesspu_upload_brr));
 		if (res)
 		{
 			st.uploads_failed++;
@@ -354,8 +735,6 @@ int _start(int argc, char *argv[])
 {
 	(void)argc;
 	(void)argv;
-	/* The ticker runs above the RPC thread (which busy-waits on sample
-	 * transfers) and above audsrv's threads. */
 	if (start_thread(ticker, 30) < 0 || start_thread(rpc_thread, 40) < 0)
 		return MODULE_NO_RESIDENT_END;
 	return MODULE_RESIDENT_END;

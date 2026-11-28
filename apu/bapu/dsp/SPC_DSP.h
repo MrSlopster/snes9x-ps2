@@ -278,6 +278,8 @@ public:
 		void (*voice)( unsigned time, int voice, int vol_l, int vol_r, int pitch );
 		// MVOLL, MVOLR, FLG, NON, PMON changed.
 		void (*global)( unsigned time, int mvol_l, int mvol_r, int flg, int non, int pmon );
+		// EVOLL, EVOLR, EFB, EDL, EON, ECEN changed (optional: SPU2 hardware echo).
+		void (*echo)( unsigned time, int evol_l, int evol_r, int efb, int edl, int eon, int ecen );
 	};
 	void set_fast_sink( const fast_sink_t* );
 	bool fast_active() const { return fast_sink != 0; }
@@ -300,6 +302,7 @@ private:
 	unsigned fast_time;
 	fast_voice_t fast_voices [voice_count];
 	int fast_global [5];
+	int fast_echo [6];
 
 	void run_fast( int clocks );
 	void fast_sample();

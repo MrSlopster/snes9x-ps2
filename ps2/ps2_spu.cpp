@@ -90,6 +90,21 @@ static void backend_upload(uint32_t addr, const uint8_t *data, uint32_t size)
 		printf("snesspu: upload %x+%x failed (%d)\n", (unsigned)addr, (unsigned)size, (int)result[0]);
 }
 
+static void backend_upload_brr(uint32_t addr, uint32_t max_size, uint16_t n_lead, uint16_t n_loop, const uint8_t *brr)
+{
+	PROF_SCOPE(PROF_IOP);
+	uint32_t brr_bytes = ((uint32_t)n_lead + (uint32_t)n_loop) * 9u;
+	wait_idle(); /* previous async upload/batch finished reading upload_buf */
+	snesspu_upload_brr *u = (snesspu_upload_brr *)upload_buf;
+	u->addr = addr;
+	u->max_size = max_size;
+	u->n_lead = n_lead;
+	u->n_loop = n_loop;
+	memcpy(upload_buf + sizeof(*u), brr, brr_bytes);
+	sceSifCallRpc(&client, SNESSPU_CMD_UPLOAD_BRR, SIF_RPC_M_NOWAIT, upload_buf, sizeof(*u) + brr_bytes,
+		      NULL, 0, NULL, NULL);
+}
+
 static void backend_events(const snesspu_event *ev, unsigned count, uint32_t now)
 {
 	PROF_SCOPE(PROF_IOP);
@@ -103,9 +118,9 @@ static void backend_events(const snesspu_event *ev, unsigned count, uint32_t now
 		      NULL, 0, NULL, NULL);
 }
 
-static const SpuBackend backend = { backend_upload, backend_events };
+static const SpuBackend backend = { backend_upload, backend_events, backend_upload_brr };
 static const S9xFastSoundSink sink = { spu_core_reset, spu_core_key_on, spu_core_key_off, spu_core_voice,
-				       spu_core_global };
+				       spu_core_global, spu_core_echo };
 
 void ps2_spu_enable(bool on)
 {

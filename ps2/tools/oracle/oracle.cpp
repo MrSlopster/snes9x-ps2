@@ -151,9 +151,9 @@ static int smp_selftest(unsigned trials)
 #include "spu2sim.h"
 static bool fast_sound = false;
 static unsigned smp_selftest_trials = 0;
-static const SpuBackend fast_backend = { spu2sim_upload, spu2sim_events };
+static const SpuBackend fast_backend = { spu2sim_upload, spu2sim_events, NULL };
 static const S9xFastSoundSink fast_sink = { spu_core_reset, spu_core_key_on, spu_core_key_off, spu_core_voice,
-					    spu_core_global };
+					    spu_core_global, spu_core_echo };
 #endif
 
 static inline uint16 to_gs(uint16 c)

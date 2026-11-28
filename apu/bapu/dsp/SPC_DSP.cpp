@@ -431,10 +431,53 @@ static short const sinc [2048] =
    -38,    41,  -328,   718, 15642,   613,  -302,    38,
 };
 
+#ifdef _EE
+/* Pre-packed 8-byte aligned Gaussian 4-tap rows indexed by fractional offset
+ * (0..255) so each voice sample loads 1 cache line (1 `ld`) instead of 4
+ * scattered lines across gauss[512], and bypasses the 5-way switch jump table. */
+static int16_t ee_gauss4 [256] [4] __attribute__((aligned(64)));
+static bool ee_gauss4_ready = false;
+
+static void ee_init_gauss4()
+{
+	for ( int off = 0; off < 256; off++ )
+	{
+		ee_gauss4 [off] [0] = gauss [255 - off];
+		ee_gauss4 [off] [1] = gauss [511 - off];
+		ee_gauss4 [off] [2] = gauss [256 + off];
+		ee_gauss4 [off] [3] = gauss [off];
+	}
+	ee_gauss4_ready = true;
+}
+#endif
+
 inline int SPC_DSP::interpolate( voice_t const* v )
 {
     int out;
     int const* in = &v->buf [(v->interp_pos >> 12) + v->buf_pos];
+
+#ifdef _EE
+    if ( __builtin_expect( Settings.InterpolationMethod == 2, 1 ) )
+    {
+        if ( __builtin_expect( !ee_gauss4_ready, 0 ) )
+            ee_init_gauss4();
+        uint64_t g64;
+        memcpy( &g64, ee_gauss4 [(v->interp_pos >> 4) & 0xFF], sizeof g64 );
+        int const g0 = (int16_t) g64;
+        int const g1 = (int16_t) (g64 >> 16);
+        int const g2 = (int16_t) (g64 >> 32);
+        int const g3 = (int16_t) (g64 >> 48);
+
+        out  = (g0 * in [0]) >> 11;
+        out += (g1 * in [1]) >> 11;
+        out += (g2 * in [2]) >> 11;
+        out = (int16_t) out;
+        out += (g3 * in [3]) >> 11;
+
+        CLAMP16( out );
+        return out & ~1;
+    }
+#endif
 
     switch (Settings.InterpolationMethod)
     {
@@ -934,7 +977,13 @@ inline void SPC_DSP::voice_output( voice_t const* v, int ch )
 {
 	// Apply left/right volume
 	int amp = (m.t_output * (int8_t) VREG(v->regs,voll + ch)) >> 7;
+#ifdef _EE
+	if ( __builtin_expect( stereo_switch != 0xffff, 0 ) &&
+	     !(stereo_switch & (1 << (v->voice_number + ch * voice_count))) )
+		amp = 0;
+#else
 	amp *= ((stereo_switch & (1 << (v->voice_number + ch * voice_count))) ? 1 : 0);
+#endif
 
 	// Add to output total
 	m.t_main_out [ch] += amp;
@@ -1256,6 +1305,8 @@ void SPC_DSP::fast_resync()
 	}
 	for ( int i = 0; i < 5; i++ )
 		fast_global [i] = -0x10000; // never a real value
+	for ( int i = 0; i < 6; i++ )
+		fast_echo [i] = -0x10000;
 	if ( fast_sink )
 		fast_sink->reset( fast_time );
 }
@@ -1276,6 +1327,19 @@ void SPC_DSP::fast_scan()
 		for ( int i = 0; i < 5; i++ )
 			fast_global [i] = g [i];
 		fast_sink->global( fast_time, g [0], g [1], g [2], g [3], g [4] );
+	}
+
+	if ( fast_sink->echo )
+	{
+		int ec [6] = { (int8_t) REG(evoll), (int8_t) REG(evolr), (int8_t) REG(efb),
+			       REG(edl) & 0x0F, REG(eon), (REG(flg) & 0x60) };
+		if ( ec [0] != fast_echo [0] || ec [1] != fast_echo [1] || ec [2] != fast_echo [2] ||
+		     ec [3] != fast_echo [3] || ec [4] != fast_echo [4] || ec [5] != fast_echo [5] )
+		{
+			for ( int i = 0; i < 6; i++ )
+				fast_echo [i] = ec [i];
+			fast_sink->echo( fast_time, ec [0], ec [1], ec [2], ec [3], ec [4], ec [5] );
+		}
 	}
 
 	for ( int i = 0; i < voice_count; i++ )

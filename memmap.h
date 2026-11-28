@@ -50,8 +50,13 @@ static inline void S9xJitCheckWRAMWrite16(uint32_t addr24)
 
 struct CMemory
 {
+#ifdef _EE
+	enum
+	{ MAX_ROM_SIZE = 0x900000 };
+#else
 	enum
 	{ MAX_ROM_SIZE = 0x1000000 };
+#endif
 
 	enum file_formats
 	{ FILE_ZIP, FILE_JMA, FILE_DEFAULT };

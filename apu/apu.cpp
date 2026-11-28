@@ -456,6 +456,7 @@ void S9xAPUSetFastSound(const S9xFastSoundSink *sink)
     dsp_sink.key_off = sink->key_off;
     dsp_sink.voice = sink->voice;
     dsp_sink.global = sink->global;
+    dsp_sink.echo = sink->echo;
     SNES::dsp.spc_dsp.set_fast_sink(&dsp_sink);
 }
 
