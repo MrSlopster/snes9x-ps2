@@ -13,6 +13,7 @@
 #include "ps2_prof.h"
 #include "ps2_idle.h"
 #include "ps2_gs.h"
+#include "ps2_jit.h"
 
 Ps2Config ps2_cfg;
 
@@ -88,6 +89,8 @@ void ps2_config_load(void)
 			ps2_cfg.dump_frames = n != 0;
 		else if (!strcmp(key, "idle_skip"))
 			ps2_cfg.idle_skip = n != 0;
+		else if (!strcmp(key, "jit"))
+			ps2_jit_enabled = n != 0;
 		else if (!strcmp(key, "netlog"))
 			ps2_cfg.netlog = n != 0;
 		else if (!strcmp(key, "netlog_host"))
@@ -126,6 +129,8 @@ bool ps2_config_save(void)
 		fprintf(f, "dump_frames=1\n");
 	if (ps2_prof_sample_all)
 		fprintf(f, "psamp_all=1\n");
+	if (!ps2_jit_enabled)
+		fprintf(f, "jit=0\n");
 	fclose(f);
 	return true;
 }

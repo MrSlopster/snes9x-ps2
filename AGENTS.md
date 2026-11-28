@@ -121,6 +121,7 @@ Measured over ps2link with `show_fps=3` (PMC lines) and `psamp_all=1`
 | Accurate sound output | `ps2/s9x_sound_driver_audsrv.*` |
 | Fast sound (SPU2 voices) | `ps2/ps2_spu.*`, `ps2_spu_core.*`, `ps2_brr_adpcm.*`, `apu/bapu/dsp/SPC_DSP.*` (`fast_*`) |
 | 65816 idle-loop skipping | `ps2/ps2_idle.*`, hooks in `cpumacro.h` (branches), `cpuexec.cpp` (interrupts), `cpu.cpp` / `snapshot.cpp` (reset) |
+| 65816 R5900 dynamic recompiler (JIT) | `ps2/ps2_jit.*`, `ps2/ps2_jit_asm.S`, Scratchpad filter in `cpuexec.cpp` (`jit=0` in `ps2.cfg` disables) |
 | SPC700 loop, idle skip, lazy timers | `apu/bapu/smp/` (`ee_*`) |
 | Deferred APU queue, handshake skip | `apu/apu.cpp` |
 | Profiler | `ps2/ps2_prof.*` |
@@ -145,3 +146,11 @@ Measured over ps2link with `show_fps=3` (PMC lines) and `psamp_all=1`
 - A zeroed `Settings` struct is not the core's default configuration
   (`MaxSpriteTilesPerLine`, `InterpolationMethod`,
   `SuperFXClockMultiplier` must be set).
+- MIPS `jal` sets `$ra = PC + 8` before executing its branch delay slot:
+  never read the incoming `$ra` inside a `jal` delay slot.
+- On the R5900 (16 KB I$, 8 KB D$, 64-entry BTAC), a 65816 JIT loses to the
+  interpreter if block chaining probes a large RDRAM table via `jr`, inlines
+  long address-range sequences at every memory op, or retries entry on every
+  interpreter step near H-events; direct J-type block linking, extended
+  basic blocks across untaken `Bcc`, and Scratchpad ROM-bitmap / L0-cache /
+  cycle-floor filtering keep I$, D$, and BTAC misses below the interpreter.

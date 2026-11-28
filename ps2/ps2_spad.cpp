@@ -4,7 +4,9 @@
  *           the Makefile; zeroed in ps2_main.cpp)
  *   0x0100  the 65816's five opcode tables, 0x400 each (cpuexec.h)
  *   0x1500  its four opcode length tables, 0x100 each
- *   0x1900  free (1792 B)
+ *   0x1900  JIT 4096-bit ROM block bitmap (512 B, ps2_jit.cpp)
+ *   0x1B00  JIT 64-entry L0 block cache + runtime state (1044 B)
+ *   0x1F14  free (236 B)
  *   0x2000  SNES Low WRAM ($0000-$1FFF, 8 KB; memmap.h S9xLowWRAM) */
 
 #define EE_SPAD_TABLES_ORIGINALS

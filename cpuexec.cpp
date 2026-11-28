@@ -67,6 +67,9 @@ void S9xMainLoop (void)
 			 * happen: ends a chain of idle-loop passes (ps2_idle.cpp). */
 			extern uint8 S9xIdleLoopLive;
 			S9xIdleLoopLive = 0;
+#ifdef _MIPS_ARCH_R5900
+			*(int32 *)0x70001F10 = -100000;
+#endif
 		}
 #endif
 		if (CPU.NMIPending)
@@ -173,6 +176,19 @@ void S9xMainLoop (void)
 
 #ifdef _EE
 		dispatch:
+#ifdef _MIPS_ARCH_R5900
+			if (!sa1 &&
+			    CPU.Cycles >= *(const int32 *)0x70001F10 &&
+			    __builtin_expect(((((const uint32 *)0x70001900)[(Registers.PBPC >> 17) & 0x7F] >>
+					       ((Registers.PBPC >> 12) & 31)) &
+					      1u) != 0,
+					     1))
+			{
+				extern bool ps2_jit_exec(void);
+				if (ps2_jit_exec())
+					continue;
+			}
+#endif
 #endif
 			if (CPU.PCBase)
 			{
@@ -265,6 +281,9 @@ static inline void S9xReschedule (void)
 
 void S9xDoHEventProcessing (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	*(int32 *)0x70001F10 = -100000;
+#endif
 #ifdef DEBUGGER
 	static char	eventname[7][32] =
 	{

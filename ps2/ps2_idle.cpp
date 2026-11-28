@@ -230,6 +230,23 @@ static uint8 last_code[16];
  * hit. Cleared from the core: see the top of this file. */
 uint8 S9xIdleLoopLive = 0;
 
+/* True only while PC is still inside the <= 12-byte loop body recorded at
+ * the previous S9xIdleLoopCheck hit; clears stale S9xIdleLoopLive if execution
+ * jumped elsewhere without taking an untaken branch. */
+bool S9xIdleLoopBlocksJit(uint32 pbpc)
+{
+	if (!S9xIdleLoopLive)
+		return false;
+	if (((pbpc ^ last.pbpc) & 0xff0000u) == 0)
+	{
+		uint16 d = (uint16)((uint16)last.pbpc - (uint16)pbpc);
+		if (d > 0 && d <= 12)
+			return true;
+	}
+	S9xIdleLoopLive = 0;
+	return false;
+}
+
 static void snapshot(LoopState &s)
 {
 	s.pbpc = Registers.PBPC;
@@ -392,6 +409,10 @@ void S9xIdleLoopReset(void)
 	last_kind = 0;
 	known.valid = false;
 	memset(kind_cache, 0, sizeof(kind_cache));
+#ifdef _MIPS_ARCH_R5900
+	extern void ps2_jit_reset(void);
+	ps2_jit_reset();
+#endif
 #ifdef ORACLE_IDLE_STATS
 	extern void ps2_idle_shadow_reset(void);
 	ps2_idle_shadow_reset();

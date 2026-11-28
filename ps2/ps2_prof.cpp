@@ -16,6 +16,7 @@
 #include "ps2_gs.h"
 #include "ps2_net.h"
 #include "ps2_idle.h"
+#include "ps2_jit.h"
 #include "ps2_config.h"
 #include "ps2_dirs.h"
 #include <stdarg.h>
@@ -227,6 +228,8 @@ static void sampler_dump(void)
 {
 	if (!hist)
 		return;
+	if (ps2_jit_enabled)
+		out("JIT blocks %u code %uB resets %u", ps2_jit_stat_blocks, ps2_jit_stat_bytes, ps2_jit_stat_resets);
 	out("PSAMP total %u other %u text %08x-%08x", samples_total, samples_other, text0, text1);
 	if (ps2_prof_sample_all)
 	{
