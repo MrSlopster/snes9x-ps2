@@ -50,9 +50,12 @@ static unsigned run_count, run_nreg;
  * TEX0 / RGBAQ / PRIM registers are omitted (no redundant CLUT reloads). */
 static u64 stream_tex0 = ~0ull, stream_rgbaq = ~0ull;
 static bool stream_prim_sprite = false;
+static bool stream_prim_flat = false;
 
 #define TILE_REGS 4 /* UV, XYZ2, UV, XYZ2 */
 #define TILE_QW 2
+#define FLAT_REGS 4 /* RGBAQ, XYZ2, RGBAQ, XYZ2 */
+#define FLAT_QW 2
 #define M7_REGS 8 /* ST, XYZ3, ST, XYZ3, ST, XYZ2, ST, XYZ2 */
 #define M7_QW 4
 
@@ -61,6 +64,7 @@ static inline void stream_invalidate_state(void)
 	stream_tex0 = ~0ull;
 	stream_rgbaq = ~0ull;
 	stream_prim_sprite = false;
+	stream_prim_flat = false;
 }
 
 static void stream_begin(void)
@@ -157,8 +161,11 @@ static u64 *image(int dbp, int dbw, int psm, int x, int y, int w, int h, unsigne
  * each small palette sits at the start of its own GS block (64 words) and
  * is selected by base pointer. Colour 0 of every palette is transparent:
  * alpha bit clear, which the alpha test rejects. */
-static uint16 shadow4[16][16], shadow2[32][4], shadow8[256];
+static uint16 shadow4[16][16], shadow2[32][4], shadow8[256], shadow_extbg[128];
 static bool clut_valid = false;
+static bool extbg_valid = false;
+static int dc_brightness = -1;
+static bool hires_mask_valid = false;
 
 static void clut_small(int cbp, const uint16 *colours, unsigned n)
 {
@@ -167,16 +174,63 @@ static void clut_small(int cbp, const uint16 *colours, unsigned n)
 		img[j] = (uint16)((j && j < n) ? ((colours[j] & 0x7FFF) | 0x8000) : 0);
 }
 
+static void clut_256(int cbp, const uint16 *colours)
+{
+	uint16 tmp[256];
+	for (unsigned i = 0; i < 256; i++)
+	{
+		/* CSM1 order: bits 3 and 4 of the index swapped */
+		unsigned pos = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+		tmp[pos] = (uint16)(i ? ((colours[i] & 0x7FFF) | 0x8000) : 0);
+	}
+	memcpy(image(cbp, 1, GS_PSM_16, 0, 0, 16, 16, 512), tmp, 512);
+}
+
 static void clut_update(void)
 {
 	const uint16 *c = IPPU.ScreenColors;
 	bool any = false;
 
+	const bool uses_dc = (Memory.FillRAM[0x2130] & 1) &&
+			     (PPU.BGMode == 3 || PPU.BGMode == 4 || PPU.BGMode == 7);
+	if (uses_dc && dc_brightness != (int)PPU.Brightness)
+	{
+		for (unsigned p = 0; p < 8; p++)
+			clut_256(vram->clut_dc[p] >> 6, DirectColourMaps[p]);
+		dc_brightness = (int)PPU.Brightness;
+		any = true;
+	}
+
+	const bool uses_extbg = PPU.BGMode == 7 && (Memory.FillRAM[0x2133] & 0x40);
+	if (uses_extbg && (!extbg_valid || memcmp(shadow_extbg, c, sizeof(shadow_extbg))))
+	{
+		memcpy(shadow_extbg, c, sizeof(shadow_extbg));
+		uint16 lo[256], hi[256];
+		for (unsigned i = 0; i < 256; i++)
+		{
+			unsigned pos = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+			lo[pos] = (uint16)((i >= 1 && i <= 127) ? ((c[i] & 0x7FFF) | 0x8000) : 0);
+			hi[pos] = (uint16)((i >= 129) ? ((c[i & 0x7F] & 0x7FFF) | 0x8000) : 0);
+		}
+		memcpy(image(vram->clut_extbg[0] >> 6, 1, GS_PSM_16, 0, 0, 16, 16, 512), lo, 512);
+		memcpy(image(vram->clut_extbg[1] >> 6, 1, GS_PSM_16, 0, 0, 16, 16, 512), hi, 512);
+		extbg_valid = true;
+		any = true;
+	}
+
 	/* Usually nothing changed since the last band: one compare says so. */
 	static uint16 last[256];
 	static int last_mode = -1;
 	if (clut_valid && last_mode == PPU.BGMode && !memcmp(last, c, sizeof(last)))
+	{
+		if (any)
+		{
+			u64 *p = ad(1);
+			AD(p, 0, GS_REG_TEXFLUSH);
+			stream_tex0 = ~0ull;
+		}
 		return;
+	}
 	memcpy(last, c, sizeof(last));
 	last_mode = PPU.BGMode;
 	ps2_gs_stats.clut_bands++;
@@ -206,14 +260,7 @@ static void clut_update(void)
 	{
 		memcpy(shadow8, c, sizeof(shadow8));
 		ps2_gs_stats.clut8++;
-		uint16 tmp[256];
-		for (unsigned i = 0; i < 256; i++)
-		{
-			/* CSM1 order: bits 3 and 4 of the index swapped */
-			unsigned pos = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
-			tmp[pos] = (uint16)(i ? ((c[i] & 0x7FFF) | 0x8000) : 0);
-		}
-		memcpy(image(vram->clut[1] >> 6, 1, GS_PSM_16, 0, 0, 16, 16, 512), tmp, 512);
+		clut_256(vram->clut[1] >> 6, c);
 		any = true;
 	}
 	else if (!uses8)
@@ -523,6 +570,9 @@ static void m7_update(void)
 /* ---- band state ----------------------------------------------------- */
 
 static bool band_active = false;  /* inside a GS band */
+static bool band_hires = false;   /* Mode 5/6 or PseudoHires on this band */
+static int band_xscale = 1;       /* 2 for Normal2x1 bands in a 512-wide frame */
+static bool frame_double_width = false;
 static bool screen_sub = false;   /* drawing the sub screen */
 static bool sub_drawn = false;    /* this band has a sub screen */
 static bool in_obj = false;       /* between OBJ begin and end */
@@ -602,17 +652,22 @@ static void fixed_fill(int upto) /* exclusive */
 
 static void flat_rect(int x0, int y0, int x1, int y1, unsigned z, unsigned rgb, unsigned alpha, int abe);
 
-/* Lines y0..y1-1 in the fixed colour, one rectangle per run. */
-static void fixed_rects(int y0, int y1, unsigned alpha, int abe)
+/* Lines y0..y1-1 in the fixed colour, one rectangle per run, across [x0, x1). */
+static void fixed_rects_span(int x0, int x1, int y0, int y1, unsigned alpha, int abe)
 {
 	for (int y = y0; y < y1;)
 	{
 		int e = y + 1;
 		while (e < y1 && fixed_line[e] == fixed_line[y])
 			e++;
-		flat_rect(0, y, 256, e, 0, rgb8(fixed_line[y]), alpha, abe);
+		flat_rect(x0, y, x1, e, 0, rgb8(fixed_line[y]), alpha, abe);
 		y = e;
 	}
+}
+
+static void fixed_rects(int y0, int y1, unsigned alpha, int abe)
+{
+	fixed_rects_span(0, 256 * band_xscale, y0, y1, alpha, abe);
 }
 
 static const char *unsupported(void);
@@ -703,10 +758,14 @@ static void flat_rect(int x0, int y0, int x1, int y1, unsigned z, unsigned rgb, 
 static void cw_mask(void)
 {
 	const bool forbid_inside = (cw_2130 & 0x30) == 0x20; /* else: outside */
-	u64 *p = ad(4);
-	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0x00FFFFFF), GS_REG_FRAME); /* alpha only */
+	int fbp = (band_hires ? vram->sub : vram->target) >> 11;
+	int sc_x0 = band_hires ? 256 : 0;
+	int sc_x1 = band_hires ? 511 : (256 * band_xscale - 1);
+	u64 *p = ad(5);
+	AD(p, GS_SET_FRAME(fbp, 512 / 64, GS_PSM_16, 0x00FFFFFF), GS_REG_FRAME); /* alpha only */
 	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
-	AD(p, GS_SET_SCISSOR(0, 255, GFX.StartY, GFX.EndY), GS_REG_SCISSOR);
+	AD(p, GS_SET_XYOFFSET((2048 - (band_hires ? 256 : 0)) << 4, 2048 << 4), GS_REG_XYOFFSET);
+	AD(p, GS_SET_SCISSOR(sc_x0, sc_x1, GFX.StartY, GFX.EndY), GS_REG_SCISSOR);
 	AD(p, GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
 	z_test = -1;
 
@@ -736,28 +795,60 @@ static void cw_mask(void)
 				from = edge[i];
 			if (from >= 0 && (!forbid && edge[i] < edge[i + 1]))
 			{
-				flat_rect(from, y, edge[i], e, 0, 0, 0, 0);
+				flat_rect(from * band_xscale, y, edge[i] * band_xscale, e, 0, 0, 0, 0);
 				from = -1;
 			}
 		}
 		if (from >= 0)
-			flat_rect(from, y, 256, e, 0, 0, 0, 0);
+			flat_rect(from * band_xscale, y, 256 * band_xscale, e, 0, 0, 0, 0);
 		y = e;
 	}
 
-	p = ad(1);
-	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+	p = ad(2);
+	AD(p, GS_SET_XYOFFSET(2048 << 4, 2048 << 4), GS_REG_XYOFFSET);
+	AD(p, GS_SET_FRAME(fbp, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
 }
 
 static void flat_rect(int x0, int y0, int x1, int y1, unsigned z, unsigned rgb, unsigned alpha, int abe)
 {
 	stream_rgbaq = ~0ull;
 	stream_prim_sprite = false;
+	stream_prim_flat = false;
 	u64 *p = ad(4);
 	AD(p, GS_SET_PRIM(6, 0, 0, 0, abe, 0, 0, 0, 0), GS_REG_PRIM);
 	AD(p, (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32), GS_REG_RGBAQ);
 	AD(p, xyz(x0, y0, z), GS_REG_XYZ2);
 	AD(p, xyz(x1, y1, z), GS_REG_XYZ2);
+}
+
+/* Fast untextured sprite emitter for Mosaic blocks (stays in REGLIST). */
+static inline void mosaic_rect_emit(int x0, int y0, int x1, int y1, unsigned z, unsigned rgb, unsigned alpha)
+{
+	if (!stream_prim_flat)
+	{
+		stream_invalidate_state();
+		u64 *p = ad(1);
+		AD(p, GS_SET_PRIM(6, 0, 0, 0, 0, 0, 0, 0, 0), GS_REG_PRIM);
+		stream_prim_flat = true;
+	}
+	if (!run_tag)
+	{
+		need(1 + FLAT_QW * 32);
+		run_tag = sp;
+		run_nreg = FLAT_REGS;
+		sp[1] = (u64)GIF_REG_RGBAQ | ((u64)GIF_REG_XYZ2 << 4) | ((u64)GIF_REG_RGBAQ << 8) |
+			((u64)GIF_REG_XYZ2 << 12);
+		sp += 2;
+		run_count = 0;
+	}
+	u64 rgbaq = (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+	sp[0] = rgbaq;
+	sp[1] = xyz(x0, y0, z);
+	sp[2] = rgbaq;
+	sp[3] = xyz(x1, y1, z);
+	sp += FLAT_REGS;
+	if (++run_count == 0x7FFF || sp > send_limit)
+		run_close();
 }
 
 /* Start drawing a screen (sub or main) of the current band: target,
@@ -770,12 +861,21 @@ void S9xGSScreen(bool8 sub)
 	if (sub)
 		sub_drawn = true;
 
+	/* In hi-res bands (Mode 5/6 or PseudoHires), Sub renders into x = 0..255
+	 * of vram->sub and Main renders into x = 256..511 of vram->sub (via
+	 * XYOFFSET), each with its own half of the 512-wide Z buffer, then
+	 * S9xGSBandEnd composes and interleaves them into vram->target. */
+	int fbp = (sub || band_hires) ? (vram->sub >> 11) : (vram->target >> 11);
+	int x_shift = (band_hires && !sub) ? 256 : 0;
+	int sc_x0 = x_shift;
+	int sc_x1 = x_shift + 256 * band_xscale - 1;
+
 	stream_invalidate_state();
 	u64 *p = ad(14);
-	AD(p, GS_SET_FRAME((sub ? vram->sub : vram->target) >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+	AD(p, GS_SET_FRAME(fbp, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
 	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 0), GS_REG_ZBUF);
-	AD(p, GS_SET_XYOFFSET(2048 << 4, 2048 << 4), GS_REG_XYOFFSET);
-	AD(p, GS_SET_SCISSOR(0, 255, GFX.StartY, GFX.EndY), GS_REG_SCISSOR);
+	AD(p, GS_SET_XYOFFSET((2048 - x_shift) << 4, 2048 << 4), GS_REG_XYOFFSET);
+	AD(p, GS_SET_SCISSOR(sc_x0, sc_x1, GFX.StartY, GFX.EndY), GS_REG_SCISSOR);
 	AD(p, GS_SET_PRMODECONT(1), GS_REG_PRMODECONT);
 	AD(p, GS_SET_COLCLAMP(1), GS_REG_COLCLAMP);
 	AD(p, GS_SET_DTHE(0), GS_REG_DTHE);
@@ -788,13 +888,22 @@ void S9xGSScreen(bool8 sub)
 	AD(p, 0, GS_REG_TEXFLUSH);
 	z_test = -1;
 
-	/* Depth 0 everywhere. The sub screen starts as the fixed colour with
-	 * alpha clear ("not a sub-screen pixel"); the main screen's colour is
-	 * covered completely by the layers and the backdrop. */
+	/* Depth 0 everywhere. In standard width, the sub screen starts as the
+	 * fixed colour with alpha clear ("not a sub-screen pixel"); in hi-res,
+	 * even columns show Sub's backdrop (CGRAM colour 0 or ForcedBackdrop)
+	 * directly when no sub layer drew. */
 	if (sub)
-		fixed_rects(GFX.StartY, GFX.EndY + 1, 0, 0);
+	{
+		if (band_hires)
+		{
+			unsigned c0 = rgb8(Settings.ForcedBackdrop ? Settings.ForcedBackdrop : IPPU.ScreenColors[0]);
+			flat_rect(0, GFX.StartY, 256, GFX.EndY + 1, 0, c0, 0, 0);
+		}
+		else
+			fixed_rects(GFX.StartY, GFX.EndY + 1, 0, 0);
+	}
 	else
-		flat_rect(0, GFX.StartY, 256, GFX.EndY + 1, 0, 0, 0, 0);
+		flat_rect(0, GFX.StartY, 256 * band_xscale, GFX.EndY + 1, 0, 0, 0, 0);
 }
 
 void S9xGSOBJBegin(void)
@@ -808,6 +917,11 @@ void S9xGSOBJBegin(void)
 
 static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u64 xyz1)
 {
+	if (stream_prim_flat)
+	{
+		run_close();
+		stream_prim_flat = false;
+	}
 	if (tex0 != stream_tex0 || rgbaq != stream_rgbaq || !stream_prim_sprite)
 	{
 		unsigned n = (tex0 != stream_tex0) + (rgbaq != stream_rgbaq) + (!stream_prim_sprite);
@@ -864,10 +978,101 @@ void S9xGSOBJEnd(void)
 	run_close();
 }
 
+static inline int tile_cbp(uint32 Tile)
+{
+	unsigned base = ((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette;
+	if (BG.TileShift == 5)
+		return (vram->clut[0] >> 6) + ((base >> 4) & 15);
+	if (BG.TileShift == 6)
+		return BG.DirectColourMode ? (vram->clut_dc[(Tile >> 10) & 7] >> 6) : (vram->clut[1] >> 6);
+	return (vram->clut[2 + ((base >> 6) & 1)] >> 6) + ((base >> 2) & 15);
+}
+
+/* Mode 5 / Mode 6 BG tile: 16 hi-res pixels across two adjacent 8x8 tiles
+ * (even columns -> Sub, odd columns -> Main), sampled directly out of the
+ * normal 2bpp/4bpp atlas with du/dx = +-2.0 texels per pixel. */
+static void draw_tile_hires_bg(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Width, uint32 StartLine,
+			       uint32 LineCount, bool math)
+{
+	uint32 pos = Offset + StartPixel * 2;
+	int y = (int)(pos >> 9);
+	int x_base = (int)((pos & 511) >> 1);
+	int line = (int)(StartLine >> 3);
+
+	int cbp = tile_cbp(Tile);
+	const Atlas &a = atlas[BG.TileShift - 4];
+	u64 tex0 = a.tex0 | ((u64)cbp << 37);
+	unsigned c = GFX.ClipColors ? 0 : 0x808080;
+	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+	u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+
+	uint8 *cache_buf = (BG.TileShift == 5) ? IPPU.TileCache[TILE_4BIT] : IPPU.TileCache[TILE_2BIT];
+	uint8 *cache_flg = (BG.TileShift == 5) ? IPPU.TileCached[TILE_4BIT] : IPPU.TileCached[TILE_2BIT];
+
+	set_ztest(ZTST_GREATER);
+	for (int half = 0; half < 2; half++)
+	{
+		int a0 = half ? ((int)StartPixel > 4 ? (int)StartPixel : 4) : (int)StartPixel;
+		int b0 = half ? (int)(StartPixel + Width)
+			      : ((int)(StartPixel + Width) < 4 ? (int)(StartPixel + Width) : 4);
+		if (a0 >= b0)
+			continue;
+
+		int sp_local = a0 - (half ? 4 : 0);
+		int w_local = b0 - a0;
+		int x_out = x_base + (a0 - (int)StartPixel);
+		uint32 t_sub = ((Tile & 0x3ff) + ((Tile & H_FLIP) ? (1 - half) : half)) & 0x3ff;
+		uint32 sub_addr = (BG.TileAddress + (t_sub << BG.TileShift)) & 0xffff;
+		uint32 n = sub_addr >> BG.TileShift;
+		uint8 *pix = &cache_buf[n << 6];
+		if (!cache_flg[n])
+			cache_flg[n] = (BG.TileShift == 5) ? S9xConvertTile4(pix, sub_addr, t_sub)
+							   : S9xConvertTile2(pix, sub_addr, t_sub);
+		if (cache_flg[n] == BLANK_TILE)
+			continue;
+		if (!a.valid[n])
+			tile_upload(a, n, pix);
+
+		int tx, ty;
+		tile_xy(a, n, tx, ty);
+		int u0, u1, v0, v1;
+		if (Tile & H_FLIP)
+		{
+			u0 = (tx + (screen_sub ? 7 : 6) - sp_local * 2) * 16 + 8;
+			u1 = u0 - w_local * 32;
+		}
+		else
+		{
+			u0 = (tx + sp_local * 2 + (screen_sub ? 0 : 1)) * 16 + 8;
+			u1 = u0 + w_local * 32;
+		}
+		if (Tile & V_FLIP)
+		{
+			v0 = (ty + 7 - line) * 16 + 8;
+			v1 = v0 - (int)LineCount * 16;
+		}
+		else
+		{
+			v0 = (ty + line) * 16 + 8;
+			v1 = v0 + (int)LineCount * 16;
+		}
+
+		ps2_gs_stats.tiles++;
+		tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x_out, y, GFX.Z2), GS_SET_UV(u1, v1),
+			  xyz(x_out + w_local, y + (int)LineCount, GFX.Z2));
+	}
+}
+
 /* The tile functions the core calls in place of its own. */
 static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Width, uint32 StartLine, uint32 LineCount,
 		      bool math)
 {
+	if (!in_obj && (PPU.BGMode == 5 || PPU.BGMode == 6))
+	{
+		draw_tile_hires_bg(Tile, Offset, StartPixel, Width, StartLine, LineCount, math);
+		return;
+	}
+
 	/* Same lookup as TileImpl::CachedTile. */
 	uint32 TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift);
 	if (Tile & 0x100)
@@ -884,10 +1089,14 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 	if (!a.valid[n])
 		tile_upload(a, n, pix);
 
-	/* Position: Offset is x + y * pitch, x from -7. The pitch is 512 in
-	 * every mode drawn here (no interlace). */
-	int y = (int)((Offset + 16) >> 9);
-	int x = (int)(Offset - ((uint32)y << 9)) + (int)StartPixel;
+	/* Position: Offset + StartPixel * PixWidth is always inside the row
+	 * [y*512 .. y*512 + 511] even when an unclipped X starts at -7. */
+	uint32 pix_w = IPPU.DoubleWidthPixels ? 2u : 1u;
+	uint32 pos = Offset + StartPixel * pix_w;
+	int y = (int)(pos >> 9);
+	int x_snes = IPPU.DoubleWidthPixels ? (int)((pos & 511) >> 1) : (int)(pos & 511);
+	int x0 = x_snes * band_xscale;
+	int x1 = (x_snes + (int)Width) * band_xscale;
 	int line = (int)(StartLine >> 3);
 
 	/* Texel range, 12.4 fixed with the usual half-texel bias; flips run
@@ -916,16 +1125,7 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 		v1 = v0 + (int)LineCount * 16;
 	}
 
-	/* Palette. */
-	unsigned base = ((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette;
-	int cbp;
-	if (BG.TileShift == 5)
-		cbp = (vram->clut[0] >> 6) + ((base >> 4) & 15);
-	else if (BG.TileShift == 6)
-		cbp = vram->clut[1] >> 6;
-	else
-		cbp = (vram->clut[2 + ((base >> 6) & 1)] >> 6) + ((base >> 2) & 15);
-
+	int cbp = tile_cbp(Tile);
 	u64 tex0 = a.tex0 | ((u64)cbp << 37);
 	/* Vertex colour: 0x80 = texture unchanged, 0 = black (colour window).
 	 * Vertex alpha: 0x80 leaves the texel's alpha alone, and so sets the
@@ -935,9 +1135,9 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
 	u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
 	u64 uv0 = GS_SET_UV(u0, v0);
-	u64 xyz0 = xyz(x, y, GFX.Z2);
+	u64 xyz0 = xyz(x0, y, GFX.Z2);
 	u64 uv1 = GS_SET_UV(u1, v1);
-	u64 xyz1 = xyz(x + (int)Width, y + (int)LineCount, GFX.Z2);
+	u64 xyz1 = xyz(x1, y + (int)LineCount, GFX.Z2);
 	ps2_gs_stats.tiles++;
 
 	if (in_obj)
@@ -958,6 +1158,60 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 	tile_emit(tex0, rgbaq, uv0, xyz0, uv1, xyz1);
 }
 
+/* Mosaic pixel block (DrawMosaicPixel16): parameter order is
+ * (Tile, Offset, StartLine, StartPixel, Width, LineCount). */
+static void draw_mosaic_pixel(uint32 Tile, uint32 Offset, uint32 StartLine, uint32 StartPixel, uint32 Width,
+			      uint32 LineCount, bool math)
+{
+	uint32 TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift);
+	if (Tile & 0x100)
+		TileAddr += BG.NameSelect;
+	TileAddr &= 0xffff;
+	uint32 n = TileAddr >> BG.TileShift;
+	uint8 *pix;
+	if (Tile & H_FLIP)
+	{
+		pix = &BG.BufferFlip[n << 6];
+		if (!BG.BufferedFlip[n])
+			BG.BufferedFlip[n] = BG.ConvertTileFlip(pix, TileAddr, Tile & 0x3ff);
+		if (BG.BufferedFlip[n] == BLANK_TILE)
+			return;
+	}
+	else
+	{
+		pix = &BG.Buffer[n << 6];
+		if (!BG.Buffered[n])
+			BG.Buffered[n] = BG.ConvertTile(pix, TileAddr, Tile & 0x3ff);
+		if (BG.Buffered[n] == BLANK_TILE)
+			return;
+	}
+
+	uint32 sx = (Tile & H_FLIP) ? (7 - StartPixel) : StartPixel;
+	uint8 c_idx = pix[((Tile & V_FLIP) ? (56 - StartLine) : StartLine) + sx];
+	if (!c_idx)
+		return;
+
+	uint16 c15;
+	if (GFX.ClipColors)
+		c15 = 0;
+	else if (BG.DirectColourMode)
+		c15 = DirectColourMaps[(Tile >> 10) & 7][c_idx];
+	else
+	{
+		unsigned base = ((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette;
+		c15 = IPPU.ScreenColors[base + c_idx];
+	}
+
+	int y = (int)(Offset >> 9);
+	int x_snes = IPPU.DoubleWidthPixels ? (int)((Offset & 511) >> 1) : (int)(Offset & 511);
+	int x0 = x_snes * band_xscale;
+	int x1 = (x_snes + (int)Width) * band_xscale;
+	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+	ps2_gs_stats.tiles++;
+	set_ztest(ZTST_GREATER);
+	mosaic_rect_emit(x0, y, x1, y + (int)LineCount, GFX.Z2, rgb8(c15), alpha);
+}
+
 static void gs_tile_nomath(uint32 Tile, uint32 Offset, uint32 StartLine, uint32 LineCount)
 {
 	draw_tile(Tile, Offset, 0, 8, StartLine, LineCount, false);
@@ -975,6 +1229,16 @@ static void gs_clipped_math(uint32 Tile, uint32 Offset, uint32 StartPixel, uint3
 			    uint32 LineCount)
 {
 	draw_tile(Tile, Offset, StartPixel, Width, StartLine, LineCount, true);
+}
+static void gs_mosaic_nomath(uint32 Tile, uint32 Offset, uint32 StartLine, uint32 StartPixel, uint32 Width,
+			     uint32 LineCount)
+{
+	draw_mosaic_pixel(Tile, Offset, StartLine, StartPixel, Width, LineCount, false);
+}
+static void gs_mosaic_math(uint32 Tile, uint32 Offset, uint32 StartLine, uint32 StartPixel, uint32 Width,
+			   uint32 LineCount)
+{
+	draw_mosaic_pixel(Tile, Offset, StartLine, StartPixel, Width, LineCount, true);
 }
 
 /* Mode 7, BG1. One strip per scanline and per piece of it: inside the
@@ -1047,7 +1311,7 @@ static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t
 		run_close();
 }
 
-void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
+static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math, int cbp)
 {
 	if (!band_active || Right <= Left)
 		return;
@@ -1056,14 +1320,14 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 	unsigned c = GFX.ClipColors ? 0 : 0x808080;
 	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
 	const int repeat = PPU.Mode7Repeat;
-	const unsigned z = (unsigned)(D + 7);
 	const int n = (int)(Right - Left);
+	const int xs = band_xscale;
 
 	/* Map texture; coordinates wrap (they are kept inside the map by hand
 	 * in the other repeat modes). Q = 1. Set PRIM once for all strips. */
 	stream_invalidate_state();
 	u64 *p = ad(4);
-	AD(p, GS_SET_TEX0(vram->m7 >> 6, 1024 / 64, GS_PSM_8, 10, 10, 1, 0, vram->clut[1] >> 6, GS_PSM_16, 0, 0, 1),
+	AD(p, GS_SET_TEX0(vram->m7 >> 6, 1024 / 64, GS_PSM_8, 10, 10, 1, 0, cbp, GS_PSM_16, 0, 0, 1),
 	   GS_REG_TEX0);
 	AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
 	AD(p, (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32), GS_REG_RGBAQ);
@@ -1119,7 +1383,7 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 			 * coordinates lose precision far from it). */
 			int xmin = aa < 0 ? X0 + aa * n : X0, ymin = cc < 0 ? Y0 + cc * n : Y0;
 			float xbase = (float)((xmin >> 18) << 18), ybase = (float)((ymin >> 18) << 18);
-			m7_strip((int)Left, (int)Right, (int)Line, z, M7_S(0), M7_T(0), M7_S(n), M7_T(n));
+			m7_strip((int)Left * xs, (int)Right * xs, (int)Line, z, M7_S(0), M7_T(0), M7_S(n), M7_T(n));
 			continue;
 		}
 
@@ -1132,12 +1396,12 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 			if (!on_map_texture)
 			{
 				p = ad(2);
-				AD(p, GS_SET_TEX0(vram->m7 >> 6, 1024 / 64, GS_PSM_8, 10, 10, 1, 0, vram->clut[1] >> 6, GS_PSM_16, 0, 0, 1),
+				AD(p, GS_SET_TEX0(vram->m7 >> 6, 1024 / 64, GS_PSM_8, 10, 10, 1, 0, cbp, GS_PSM_16, 0, 0, 1),
 				   GS_REG_TEX0);
 				AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
 				on_map_texture = true;
 			}
-			m7_strip((int)Left + i0, (int)Left + i1, (int)Line, z, M7_S(i0), M7_T(i0), M7_S(i1), M7_T(i1));
+			m7_strip(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z, M7_S(i0), M7_T(i0), M7_S(i1), M7_T(i1));
 		}
 		if (repeat == 3 && (i0 > 0 || i1 < n))
 		{
@@ -1147,7 +1411,7 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 			if (on_map_texture)
 			{
 				p = ad(2);
-				AD(p, GS_SET_TEX0(vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 1, 0, vram->clut[1] >> 6, GS_PSM_16, 0, 0, 1),
+				AD(p, GS_SET_TEX0(vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 1, 0, cbp, GS_PSM_16, 0, 0, 1),
 				   GS_REG_TEX0);
 				AD(p, GS_SET_CLAMP(3, 3, 7, 0, 7, 0), GS_REG_CLAMP);
 				on_map_texture = false;
@@ -1162,7 +1426,7 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 				int xa = X0 + aa * a, ya = Y0 + cc * a;
 				int xmin = aa < 0 ? xa + aa * (b - a) : xa, ymin = cc < 0 ? ya + cc * (b - a) : ya;
 				int xb = (xmin >> 11) << 11, yb = (ymin >> 11) << 11; /* whole characters */
-				m7_strip((int)Left + a, (int)Left + b, (int)Line, z,
+				m7_strip(((int)Left + a) * xs, ((int)Left + b) * xs, (int)Line, z,
 					 ((float)(xa - xb) + 0.5f) / (512.0f * 256.0f), ((float)(ya - yb) + 0.5f) / (256.0f * 256.0f),
 					 ((float)(xa + aa * (b - a) - xb) + 0.5f) / (512.0f * 256.0f),
 					 ((float)(ya + cc * (b - a) - yb) + 0.5f) / (256.0f * 256.0f));
@@ -1177,6 +1441,151 @@ void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
 	AD(p, GS_SET_CLAMP(1, 1, 0, 0, 0, 0), GS_REG_CLAMP);
 }
 
+/* Mode 7 Mosaic (BG1 and EXTBG BG2): matches TileImpl::DrawTileMosaic. */
+static void s9x_gs_mode7_mosaic(int bg, uint32 Left, uint32 Right, int D, bool8 math)
+{
+	if (!band_active || Right <= Left)
+		return;
+
+	int HMosaic = 1, VMosaic = 1, MosaicStart = 0;
+	int32 MLeft = (int32)Left, MRight = (int32)Right;
+	int StartY = (int)GFX.StartY;
+
+	if (PPU.BGMosaic[0] && PPU.Mosaic > 1)
+	{
+		VMosaic = PPU.Mosaic;
+		MosaicStart = (int)(((uint32)GFX.StartY - PPU.MosaicStart) % (uint32)VMosaic);
+		StartY -= MosaicStart;
+		if (StartY < 0)
+		{
+			MosaicStart += StartY;
+			StartY = 0;
+		}
+	}
+	if (PPU.BGMosaic[bg] && PPU.Mosaic > 1)
+	{
+		HMosaic = PPU.Mosaic;
+		MLeft -= MLeft % HMosaic;
+		MRight += HMosaic - 1;
+		MRight -= MRight % HMosaic;
+	}
+
+	const uint16 *pal = GFX.ClipColors
+				    ? BlackColourMap
+				    : ((bg == 0 && (Memory.FillRAM[0x2130] & 1)) ? DirectColourMaps[0] : IPPU.ScreenColors);
+	const uint8 mask = (bg == 1) ? 0x7f : 0xff;
+	const unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+	const uint8 *VRAM1 = Memory.VRAM + 1;
+	set_ztest(ZTST_GREATER);
+
+	struct SLineMatrixData *l = &LineMatrixData[StartY];
+	for (int Line = StartY; Line <= (int)GFX.EndY; Line += VMosaic, l += VMosaic)
+	{
+		int cur_vm = VMosaic;
+		if (Line + cur_vm > (int)GFX.EndY + 1)
+			cur_vm = (int)GFX.EndY - Line + 1;
+
+		int32 HOffset = ((int32)l->M7HOFS << 19) >> 19;
+		int32 VOffset = ((int32)l->M7VOFS << 19) >> 19;
+		int32 CentreX = ((int32)l->CentreX << 19) >> 19;
+		int32 CentreY = ((int32)l->CentreY << 19) >> 19;
+
+		int starty = PPU.Mode7VFlip ? 255 - (Line + 1) : (Line + 1);
+		int yy = VOffset - CentreY;
+		yy = (yy & 0x2000) ? (yy | ~0x3ff) : (yy & 0x3ff);
+
+		int BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
+		int DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+
+		int startx, aa, cc;
+		if (PPU.Mode7HFlip)
+		{
+			startx = MRight - 1;
+			aa = -l->MatrixA;
+			cc = -l->MatrixC;
+		}
+		else
+		{
+			startx = MLeft;
+			aa = l->MatrixA;
+			cc = l->MatrixC;
+		}
+
+		int xx = HOffset - CentreX;
+		xx = (xx & 0x2000) ? (xx | ~0x3ff) : (xx & 0x3ff);
+		int AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
+		int CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
+
+		uint8 ctr = 1;
+		int y0 = Line + MosaicStart;
+		int y1 = Line + cur_vm;
+		for (int32 x = MLeft; x < MRight; x++, AA += aa, CC += cc)
+		{
+			if (--ctr)
+				continue;
+			ctr = (uint8)HMosaic;
+
+			uint8 b;
+			if (!PPU.Mode7Repeat)
+			{
+				int X = ((AA + BB) >> 8) & 0x3ff;
+				int Y = ((CC + DD) >> 8) & 0x3ff;
+				const uint8 *TileData = VRAM1 + (Memory.VRAM[((Y & ~7) << 5) + ((X >> 2) & ~1)] << 7);
+				b = *(TileData + ((Y & 7) << 4) + ((X & 7) << 1));
+			}
+			else
+			{
+				int X = (AA + BB) >> 8;
+				int Y = (CC + DD) >> 8;
+				if (((X | Y) & ~0x3ff) == 0)
+				{
+					const uint8 *TileData = VRAM1 + (Memory.VRAM[((Y & ~7) << 5) + ((X >> 2) & ~1)] << 7);
+					b = *(TileData + ((Y & 7) << 4) + ((X & 7) << 1));
+				}
+				else if (PPU.Mode7Repeat == 3)
+					b = *(VRAM1 + ((Y & 7) << 4) + ((X & 7) << 1));
+				else
+					continue;
+			}
+
+			uint8 Pix = b & mask;
+			if (Pix && y0 < y1)
+			{
+				int x0 = x < (int32)Left ? (int)Left : (int)x;
+				int x1 = (x + HMosaic > (int32)Right) ? (int)Right : (int)(x + HMosaic);
+				if (x0 < x1)
+				{
+					unsigned z = (bg == 1) ? (unsigned)(D + ((b & 0x80) ? 11 : 3)) : (unsigned)(D + 7);
+					mosaic_rect_emit(x0 * band_xscale, y0, x1 * band_xscale, y1, z, rgb8(pal[Pix]), alpha);
+				}
+			}
+		}
+		MosaicStart = 0;
+	}
+}
+
+void S9xGSMode7(uint32 Left, uint32 Right, int D, bool8 math)
+{
+	if (PPU.Mosaic > 1 && PPU.BGMosaic[0])
+	{
+		s9x_gs_mode7_mosaic(0, Left, Right, D, math);
+		return;
+	}
+	int cbp = (Memory.FillRAM[0x2130] & 1) ? (vram->clut_dc[0] >> 6) : (vram->clut[1] >> 6);
+	s9x_gs_mode7_pass(Left, Right, (unsigned)(D + 7), math, cbp);
+}
+
+static void s9x_gs_mode7_bg2(uint32 Left, uint32 Right, int D, bool8 math)
+{
+	if (PPU.Mosaic > 1 && (PPU.BGMosaic[0] || PPU.BGMosaic[1]))
+	{
+		s9x_gs_mode7_mosaic(1, Left, Right, D, math);
+		return;
+	}
+	s9x_gs_mode7_pass(Left, Right, (unsigned)(D + 3), math, vram->clut_extbg[0] >> 6);
+	s9x_gs_mode7_pass(Left, Right, (unsigned)(D + 11), math, vram->clut_extbg[1] >> 6);
+}
+
 static void gs_mode7_nomath(uint32 Left, uint32 Right, int D)
 {
 	S9xGSMode7(Left, Right, D, FALSE);
@@ -1185,15 +1594,25 @@ static void gs_mode7_math(uint32 Left, uint32 Right, int D)
 {
 	S9xGSMode7(Left, Right, D, TRUE);
 }
+static void gs_mode7_bg2_nomath(uint32 Left, uint32 Right, int D)
+{
+	s9x_gs_mode7_bg2(Left, Right, D, FALSE);
+}
+static void gs_mode7_bg2_math(uint32 Left, uint32 Right, int D)
+{
+	s9x_gs_mode7_bg2(Left, Right, D, TRUE);
+}
 
 /* Backdrop: depth 1, colour 0, wherever no layer drew. */
 static void backdrop(uint32 Left, uint32 Right, bool math)
 {
 	if (screen_sub)
-		return; /* the sub screen's backdrop is the fixed colour it was cleared to */
+		return; /* sub screen's backdrop was already filled in S9xGSScreen */
 	set_ztest(ZTST_GREATER);
-	unsigned c = GFX.ClipColors ? 0 : rgb8(IPPU.ScreenColors[0]);
-	flat_rect((int)Left, GFX.StartY, (int)Right, GFX.EndY + 1, 1, c, math ? 0x80 : 0x40, 0);
+	unsigned c = Settings.ForcedBackdrop ? rgb8(Settings.ForcedBackdrop)
+					     : (GFX.ClipColors ? 0 : rgb8(IPPU.ScreenColors[0]));
+	flat_rect((int)Left * band_xscale, GFX.StartY, (int)Right * band_xscale, GFX.EndY + 1, 1, c,
+		  math ? 0x80 : 0x40, 0);
 }
 static void gs_backdrop_nomath(uint32, uint32 Left, uint32 Right)
 {
@@ -1212,10 +1631,14 @@ void S9xGSSelectRenderers(void)
 	GFX.DrawTileMath = gs_tile_math;
 	GFX.DrawClippedTileNomath = gs_clipped_nomath;
 	GFX.DrawClippedTileMath = gs_clipped_math;
+	GFX.DrawMosaicPixelNomath = gs_mosaic_nomath;
+	GFX.DrawMosaicPixelMath = gs_mosaic_math;
 	GFX.DrawBackdropNomath = gs_backdrop_nomath;
 	GFX.DrawBackdropMath = gs_backdrop_math;
 	GFX.DrawMode7BG1Nomath = gs_mode7_nomath;
 	GFX.DrawMode7BG1Math = gs_mode7_math;
+	GFX.DrawMode7BG2Nomath = gs_mode7_bg2_nomath;
+	GFX.DrawMode7BG2Math = gs_mode7_bg2_math;
 }
 
 /* ---- bands ---------------------------------------------------------- */
@@ -1223,36 +1646,53 @@ void S9xGSSelectRenderers(void)
 /* Can the GS draw a band in the current PPU state? */
 static const char *unsupported(void)
 {
-	if (PPU.BGMode == 5 || PPU.BGMode == 6)
-		return "hi-res mode";
-	if (PPU.BGMode == 7)
-	{
-		if (vram->m7 <= 0)
-			return "mode 7 (no GS memory for the map)";
-		if (Memory.FillRAM[0x2133] & 0x40)
-			return "mode 7 EXTBG";
-		if (Memory.FillRAM[0x2130] & 1)
-			return "direct colour";
-	}
-	if (IPPU.PseudoHires || IPPU.DoubleWidthPixels || IPPU.DoubleHeightPixels || IPPU.Interlace)
-		return "hi-res / interlace";
-	uint8 layers = Memory.FillRAM[0x212c] | Memory.FillRAM[0x212d];
-	if (PPU.Mosaic > 1)
-		for (int n = 0; n < 4; n++)
-			if (PPU.BGMosaic[n] && (layers & (1 << n)))
-				return "mosaic";
-	if ((Memory.FillRAM[0x2130] & 1) && (PPU.BGMode == 3 || PPU.BGMode == 4))
-		return "direct colour";
+	if (PPU.BGMode == 7 && vram->m7 <= 0)
+		return "mode 7 (no GS memory for the map)";
+	if (IPPU.DoubleHeightPixels || IPPU.Interlace)
+		return "interlace";
+	bool hires = PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.PseudoHires;
 	bool math = (Memory.FillRAM[0x2130] & 0x30) != 0x30 && (Memory.FillRAM[0x2131] & 0x3f);
-	if (math && IPPU.MaxBrightness != 0xf)
-		return "colour math with brightness";
-	if (math && (Memory.FillRAM[0x2131] & 0x40) && (Memory.FillRAM[0x2130] & 0xc0))
-		return "half colour math with colour window";
-	if (Settings.ForcedBackdrop)
-		return "forced backdrop";
+	if (hires && math && (Memory.FillRAM[0x2130] & 2) && (Memory.FillRAM[0x2130] & 0xc0))
+		return "hi-res sub math with colour clip";
 	if (GFX.PPL != 512)
 		return "pitch";
 	return NULL;
+}
+
+/* Stretch previously rendered 256-wide GS scanlines 0..upto_y-1 in
+ * vram->target across 0..511 when a frame switches to hi-res mid-frame. */
+static void stretch_target_to_512(int upto_y)
+{
+	if (upto_y <= 0)
+		return;
+	stream_invalidate_state();
+	u64 *p = ad(13);
+	AD(p, 0, GS_REG_TEXFLUSH);
+	AD(p, GS_SET_FRAME(vram->sub >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+	AD(p, GS_SET_XYOFFSET(2048 << 4, 2048 << 4), GS_REG_XYOFFSET);
+	AD(p, GS_SET_SCISSOR(0, 255, 0, upto_y - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_TEXA(0, 0, 0x80), GS_REG_TEXA);
+	AD(p, GS_SET_TEX1(1, 0, 0, 0, 0, 0, 0), GS_REG_TEX1);
+	AD(p, GS_SET_TEX0(vram->target >> 6, 512 / 64, GS_PSM_16, 9, 9, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
+	AD(p, GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+	AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+	AD(p, GS_SET_UV(8, 8), GS_REG_UV);
+	AD(p, xyz(0, 0, 0), GS_REG_XYZ2);
+	AD(p, GS_SET_UV(256 * 16 + 8, upto_y * 16 + 8), GS_REG_UV);
+	AD(p, xyz(256, upto_y, 0), GS_REG_XYZ2);
+
+	p = ad(9);
+	AD(p, 0, GS_REG_TEXFLUSH);
+	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+	AD(p, GS_SET_SCISSOR(0, 511, 0, upto_y - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_TEX0(vram->sub >> 6, 512 / 64, GS_PSM_16, 9, 8, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
+	AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+	AD(p, GS_SET_UV(8, 8), GS_REG_UV);
+	AD(p, xyz(0, 0, 0), GS_REG_XYZ2);
+	AD(p, GS_SET_UV(256 * 16 + 8, upto_y * 16 + 8), GS_REG_UV);
+	AD(p, xyz(512, upto_y, 0), GS_REG_XYZ2);
+	z_test = -1;
 }
 
 bool8 S9xGSBandBegin(void)
@@ -1260,6 +1700,12 @@ bool8 S9xGSBandBegin(void)
 	PS2_STAGE("gs: band");
 	if (!enabled || !vram || !frame_open)
 		return FALSE;
+	if (!frame_double_width && IPPU.DoubleWidthPixels)
+	{
+		if (frame_has_gs && GFX.StartY > 0)
+			stretch_target_to_512((int)GFX.StartY);
+		frame_double_width = true;
+	}
 	const char *why = unsupported();
 	if (why)
 	{
@@ -1287,6 +1733,8 @@ bool8 S9xGSBandBegin(void)
 		S9xComputeClipWindows();
 	}
 	band_active = true;
+	band_hires = PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.PseudoHires;
+	band_xscale = (!band_hires && IPPU.DoubleWidthPixels) ? 2 : 1;
 	sub_drawn = false;
 	in_obj = false;
 	frame_has_gs = true;
@@ -1297,61 +1745,392 @@ bool8 S9xGSBandBegin(void)
 	return TRUE;
 }
 
-/* Colour math for the band just drawn: blend the sub screen (or the fixed
- * colour) onto the main-screen pixels whose alpha bit is set. */
+/* Sorted colour-window edges [0..256] for line y, plus ClipColors predicate. */
+static void cw_edges(uint32 w, int edge[6])
+{
+	edge[0] = 0;
+	edge[1] = (int)(w & 255);
+	edge[2] = (int)((w >> 8) & 255) + 1;
+	edge[3] = (int)((w >> 16) & 255);
+	edge[4] = (int)(w >> 24) + 1;
+	edge[5] = 256;
+	for (int i = 1; i < 5; i++)
+		for (int j = i + 1; j < 5; j++)
+			if (edge[j] < edge[i])
+			{
+				int t = edge[i];
+				edge[i] = edge[j];
+				edge[j] = t;
+			}
+}
+
+static inline bool cw_clip_colors_at(uint8 r2130, uint32 w, int x)
+{
+	switch (r2130 & 0xc0)
+	{
+	case 0x40: return !cw_inside(w, x);
+	case 0x80: return cw_inside(w, x);
+	case 0xc0: return true;
+	default: return false;
+	}
+}
+
+static void apply_brightness_cap(int fbp, int dst_x, int w, int y0, int y1)
+{
+	unsigned cap = brightness_cap[63] & 0x1f;
+	if (cap >= 31)
+		return;
+	unsigned k = 31 - cap;
+	unsigned bias_rgb = (k << 3) | (k << 11) | (k << 19);
+	u64 *p = ad(4);
+	AD(p, GS_SET_FRAME(fbp, 512 / 64, GS_PSM_16, 0x80000000), GS_REG_FRAME);
+	AD(p, GS_SET_SCISSOR(dst_x, dst_x + w - 1, y0, y1 - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_TEST(0, 0, 0, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
+	AD(p, GS_SET_ALPHA(0, 2, 2, 1, 0x80), GS_REG_ALPHA);
+	flat_rect(dst_x, y0, dst_x + w, y1, 0, bias_rgb, 0x80, 1);
+	p = ad(1);
+	AD(p, GS_SET_ALPHA(1, 0, 2, 2, 0x80), GS_REG_ALPHA);
+	flat_rect(dst_x, y0, dst_x + w, y1, 0, bias_rgb, 0x80, 1);
+}
+
+/* Blend one horizontal span [x0, x1) (in 0..256 logical coordinates, scaled
+ * by xs and placed at dst_x_off) of target buffer fbp. When tex_shift1 is
+ * true, the sub-screen texture is sampled shifted right by +1 pixel
+ * (u=0 at x=0, u=0..255 at x=1..256) for hi-res even columns. */
+static void band_math_span(int fbp, int dst_x_off, int xs, int x0, int x1, int y0, int y1, bool span_half,
+			   bool subtract, bool use_sub, bool use_tex, int tex_tbp, bool tex_shift1)
+{
+	if (x0 >= x1)
+		return;
+	u64 full = subtract ? GS_SET_ALPHA(1, 0, 2, 2, 0x80) : GS_SET_ALPHA(0, 2, 2, 1, 0x80);
+	u64 halved = subtract ? GS_SET_ALPHA(1, 0, 2, 2, 0x40) : GS_SET_ALPHA(0, 1, 2, 1, 0x40);
+	int dx0 = dst_x_off + x0 * xs, dx1 = dst_x_off + x1 * xs;
+
+	u64 *p = ad(3);
+	AD(p, GS_SET_FRAME(fbp, 512 / 64, GS_PSM_16, 0x80000000), GS_REG_FRAME); /* keep alpha */
+	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+	AD(p, GS_SET_SCISSOR(dx0, dx1 - 1, y0, y1 - 1), GS_REG_SCISSOR);
+	z_test = -1;
+
+	if (!use_tex)
+	{
+		p = ad(2);
+		AD(p, GS_SET_TEST(0, 0, 0, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
+		AD(p, (span_half && !use_sub) ? halved : full, GS_REG_ALPHA);
+		fixed_rects_span(dx0, dx1, y0, y1, 0x80, 1);
+		return;
+	}
+
+	stream_invalidate_state();
+	p = ad(3);
+	AD(p, GS_SET_TEXA(0, 0, 0x80), GS_REG_TEXA);
+	AD(p, GS_SET_TEX0(tex_tbp, 512 / 64, GS_PSM_16, 9, 8, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
+	AD(p, 0, GS_REG_TEXFLUSH);
+	for (int pass = 0; pass < (span_half ? 2 : 1); pass++)
+	{
+		p = ad(3);
+		if (!span_half)
+			AD(p, GS_SET_TEST(0, 0, 0, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
+		else if (pass == 0) /* sub-screen pixels: alpha >= 0x80 */
+			AD(p, GS_SET_TEST(1, 5, 0x80, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
+		else /* fixed colour: alpha < 0x80 */
+			AD(p, GS_SET_TEST(1, 2, 0x80, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
+		AD(p, (span_half && pass == 0) ? halved : full, GS_REG_ALPHA);
+		AD(p, GS_SET_PRIM(6, 0, 1, 0, 1, 0, 1, 0, 0), GS_REG_PRIM);
+
+		if (!tex_shift1)
+		{
+			p = ad(4);
+			AD(p, GS_SET_UV(x0 * xs * 16 + 8, y0 * 16 + 8), GS_REG_UV);
+			AD(p, xyz(dx0, y0, 0), GS_REG_XYZ2);
+			AD(p, GS_SET_UV(x1 * xs * 16 + 8, y1 * 16 + 8), GS_REG_UV);
+			AD(p, xyz(dx1, y1, 0), GS_REG_XYZ2);
+		}
+		else
+		{
+			if (x0 == 0)
+			{
+				p = ad(4);
+				AD(p, GS_SET_UV(8, y0 * 16 + 8), GS_REG_UV);
+				AD(p, xyz(dst_x_off, y0, 0), GS_REG_XYZ2);
+				AD(p, GS_SET_UV(16 + 8, y1 * 16 + 8), GS_REG_UV);
+				AD(p, xyz(dst_x_off + 1, y1, 0), GS_REG_XYZ2);
+			}
+			int sx0 = x0 < 1 ? 1 : x0;
+			if (sx0 < x1)
+			{
+				p = ad(4);
+				AD(p, GS_SET_UV((sx0 - 1) * 16 + 8, y0 * 16 + 8), GS_REG_UV);
+				AD(p, xyz(dst_x_off + sx0, y0, 0), GS_REG_XYZ2);
+				AD(p, GS_SET_UV((x1 - 1) * 16 + 8, y1 * 16 + 8), GS_REG_UV);
+				AD(p, xyz(dst_x_off + x1, y1, 0), GS_REG_XYZ2);
+			}
+		}
+	}
+}
+
+/* Colour math for a standard (non-hires or Normal2x1) band. */
 static void band_math(void)
 {
 	uint8 r2130 = Memory.FillRAM[0x2130], r2131 = Memory.FillRAM[0x2131];
 	if ((r2130 & 0x30) == 0x30 || !(r2131 & 0x3f))
 		return;
 	bool subtract = (r2131 & 0x80) != 0, half = (r2131 & 0x40) != 0, use_sub = (r2130 & 2) != 0;
-
-	/* (Cs - 0) * F + Cd, or (Cd - Cs) * F + 0; F = 1 or 1/2. Halved
-	 * addition is (Cs - Cd) / 2 + Cd. */
-	u64 full = subtract ? GS_SET_ALPHA(1, 0, 2, 2, 0x80) : GS_SET_ALPHA(0, 2, 2, 1, 0x80);
-	u64 halved = subtract ? GS_SET_ALPHA(1, 0, 2, 2, 0x40) : GS_SET_ALPHA(0, 1, 2, 1, 0x40);
-
 	int y0 = GFX.StartY, y1 = GFX.EndY + 1;
-	u64 *p = ad(3);
-	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0x80000000), GS_REG_FRAME); /* keep alpha */
-	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
-	AD(p, GS_SET_SCISSOR(0, 255, GFX.StartY, GFX.EndY), GS_REG_SCISSOR);
-	z_test = -1;
+	int fbp = vram->target >> 11;
+	int xs = band_xscale;
 
-	if (!sub_drawn)
+	if (!half || !(r2130 & 0xc0))
 	{
-		/* Fixed colour everywhere. Half applies only when the sub screen
-		 * is not part of the math at all. */
-		p = ad(2);
-		AD(p, GS_SET_TEST(0, 0, 0, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
-		AD(p, (half && !use_sub) ? halved : full, GS_REG_ALPHA);
-		fixed_rects(y0, y1, 0x80, 1);
+		band_math_span(fbp, 0, xs, 0, 256, y0, y1, half, subtract, use_sub, sub_drawn, vram->sub >> 6, false);
+	}
+	else if ((r2130 & 0xc0) == 0xc0)
+	{
+		/* ClipColors everywhere: halving is suppressed across the band. */
+		band_math_span(fbp, 0, xs, 0, 256, y0, y1, false, subtract, use_sub, sub_drawn, vram->sub >> 6, false);
+	}
+	else
+	{
+		/* Split [0, 256) by the colour window: ClipColors spans use full
+		 * math, unclipped spans use halved math. */
+		int edge[6];
+		cw_edges(win_line[y0], edge);
+		for (int i = 0; i < 5;)
+		{
+			if (edge[i] >= edge[i + 1])
+			{
+				i++;
+				continue;
+			}
+			bool clip_col = cw_clip_colors_at(r2130, win_line[y0], edge[i]);
+			int j = i + 1;
+			while (j < 5 && (edge[j] >= edge[j + 1] || cw_clip_colors_at(r2130, win_line[y0], edge[j]) == clip_col))
+				j++;
+			band_math_span(fbp, 0, xs, edge[i], edge[j], y0, y1, clip_col ? false : true, subtract, use_sub,
+				       sub_drawn, vram->sub >> 6, false);
+			i = j;
+		}
+	}
+
+	if (!subtract && (!half || use_sub) && IPPU.MaxBrightness != 0xf)
+		apply_brightness_cap(fbp, 0, 256 * xs, y0, y1);
+}
+
+static void hires_mask_ensure(void)
+{
+	if (hires_mask_valid)
 		return;
+	uint16 m[64];
+	for (int y = 0; y < 8; y++)
+		for (int x = 0; x < 8; x++)
+			m[y * 8 + x] = (x & 1) ? 0x8000 : 0x0000;
+	memcpy(image(vram->hires_mask >> 6, 1, GS_PSM_16, 0, 0, 8, 8, 128), m, 128);
+	u64 *p = ad(1);
+	AD(p, 0, GS_REG_TEXFLUSH);
+	stream_tex0 = ~0ull;
+	hires_mask_valid = true;
+}
+
+static void gs_copy_rect(int dst_fbp, u32 fbm, int dx0, int dx1, int src_tbp, int sx0, int sx1, int y0, int y1,
+			 int date, int datm, int texa_ta0 = 0x00)
+{
+	stream_invalidate_state();
+	u64 *p = ad(12);
+	AD(p, GS_SET_FRAME(dst_fbp, 512 / 64, GS_PSM_16, fbm), GS_REG_FRAME);
+	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+	AD(p, GS_SET_SCISSOR(dx0, dx1 - 1, y0, y1 - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_TEXA(texa_ta0, 0, 0x80), GS_REG_TEXA);
+	AD(p, GS_SET_TEX1(1, 0, 0, 0, 0, 0, 0), GS_REG_TEX1);
+	AD(p, GS_SET_TEX0(src_tbp, 512 / 64, GS_PSM_16, 9, 9, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
+	AD(p, GS_SET_TEST(0, 0, 0, 0, date, datm, 1, ZTST_ALWAYS), GS_REG_TEST);
+	AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+	AD(p, GS_SET_UV(sx0 * 16 + 8, y0 * 16 + 8), GS_REG_UV);
+	AD(p, xyz(dx0, y0, 0), GS_REG_XYZ2);
+	AD(p, GS_SET_UV(sx1 * 16 + 8, y1 * 16 + 8), GS_REG_UV);
+	AD(p, xyz(dx1, y1, 0), GS_REG_XYZ2);
+	z_test = -1;
+}
+
+/* Interleave 256-wide Even (sub[0..256]) and 256-wide Odd (sub[256..512])
+ * into 512-wide vram->target, optionally running hi-res colour math first. */
+static void hires_compose(void)
+{
+	int y0 = GFX.StartY, y1 = GFX.EndY + 1;
+	uint8 r2130 = Memory.FillRAM[0x2130], r2131 = Memory.FillRAM[0x2131];
+	bool do_math = (r2130 & 0x30) != 0x30 && (r2131 & 0x3f);
+	bool subtract = (r2131 & 0x80) != 0, half = (r2131 & 0x40) != 0, use_sub = (r2130 & 2) != 0;
+
+	hires_mask_ensure();
+	u64 *p = ad(2);
+	AD(p, GS_SET_XYOFFSET(2048 << 4, 2048 << 4), GS_REG_XYOFFSET);
+	AD(p, 0, GS_REG_TEXFLUSH);
+
+	if (!do_math && !(r2130 & 0xc0))
+	{
+		/* Fast 3-sprite interleave straight from vram->sub to vram->target. */
+		gs_copy_rect(vram->target >> 11, 0, 0, 512, vram->sub >> 6, 0, 256, y0, y1, 0, 0);
+	}
+	else if (!do_math)
+	{
+		/* ClipColors without colour math: zero shifted ClipColors spans in
+		 * Even (target[0..256]), copy back to sub[0..256], then interleave. */
+		gs_copy_rect(vram->target >> 11, 0, 0, 256, vram->sub >> 6, 0, 256, y0, y1, 0, 0);
+		int edge[6];
+		cw_edges(win_line[y0], edge);
+		p = ad(3);
+		AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+		AD(p, GS_SET_SCISSOR(0, 255, y0, y1 - 1), GS_REG_SCISSOR);
+		AD(p, GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+		for (int i = 0; i < 5; i++)
+		{
+			if (edge[i] < edge[i + 1] && cw_clip_colors_at(r2130, win_line[y0], edge[i]))
+			{
+				int sx0 = (edge[i] == 0) ? 0 : (edge[i] + 1);
+				int sx1 = (edge[i + 1] + 1 > 256) ? 256 : (edge[i + 1] + 1);
+				if (sx0 < sx1)
+					flat_rect(sx0, y0, sx1, y1, 0, 0, 0, 0);
+			}
+		}
+		p = ad(1);
+		AD(p, 0, GS_REG_TEXFLUSH);
+		gs_copy_rect(vram->sub >> 11, 0, 0, 256, vram->target >> 6, 0, 256, y0, y1, 0, 0);
+		p = ad(1);
+		AD(p, 0, GS_REG_TEXFLUSH);
+		gs_copy_rect(vram->target >> 11, 0, 0, 512, vram->sub >> 6, 0, 256, y0, y1, 0, 0);
+	}
+	else
+	{
+		/* Full hi-res colour math in 256-wide space (Even in target[0..256],
+		 * Odd in target[256..512]) before interleaving to 512px. */
+		gs_copy_rect(vram->target >> 11, 0, 0, 256, vram->sub >> 6, 0, 256, y0, y1, 0, 0);
+		if (r2130 & 0xc0)
+		{
+			int edge[6];
+			cw_edges(win_line[y0], edge);
+			p = ad(3);
+			AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+			AD(p, GS_SET_SCISSOR(0, 255, y0, y1 - 1), GS_REG_SCISSOR);
+			AD(p, GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+			for (int i = 0; i < 5; i++)
+			{
+				if (edge[i] < edge[i + 1] && cw_clip_colors_at(r2130, win_line[y0], edge[i]))
+				{
+					int sx0 = (edge[i] == 0) ? 0 : (edge[i] + 1);
+					int sx1 = (edge[i + 1] + 1 > 256) ? 256 : (edge[i + 1] + 1);
+					if (sx0 < sx1)
+						flat_rect(sx0, y0, sx1, y1, 0, 0, 0, 0);
+				}
+			}
+		}
+		/* Even[k].alpha = Main[max(0, k-1)].math */
+		gs_copy_rect(vram->target >> 11, 0x00FFFFFF, 0, 1, vram->sub >> 6, 256, 257, y0, y1, 0, 0);
+		gs_copy_rect(vram->target >> 11, 0x00FFFFFF, 1, 256, vram->sub >> 6, 256, 511, y0, y1, 0, 0);
+		/* Odd = Main */
+		gs_copy_rect(vram->target >> 11, 0, 256, 512, vram->sub >> 6, 256, 512, y0, y1, 0, 0);
+
+		/* Replace Sub's backdrop pixels (alpha == 0) in sub[0..256] with
+		 * FixedColour while preserving Sub.sd in alpha. */
+		p = ad(4);
+		AD(p, GS_SET_FRAME(vram->sub >> 11, 512 / 64, GS_PSM_16, use_sub ? 0x80000000 : 0), GS_REG_FRAME);
+		AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+		AD(p, GS_SET_SCISSOR(0, 255, y0, y1 - 1), GS_REG_SCISSOR);
+		AD(p, GS_SET_TEST(0, 0, 0, 0, use_sub ? 1 : 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+		fixed_rects_span(0, 256, y0, y1, 0, 0);
+		p = ad(1);
+		AD(p, 0, GS_REG_TEXFLUSH);
+
+		/* Blend Odd (target[256..512]) against Sub_fixed (sub[0..256]). */
+		if (!half || !(r2130 & 0xc0))
+			band_math_span(vram->target >> 11, 256, 1, 0, 256, y0, y1, half, subtract, use_sub, use_sub,
+				       vram->sub >> 6, false);
+		else if ((r2130 & 0xc0) == 0xc0)
+			band_math_span(vram->target >> 11, 256, 1, 0, 256, y0, y1, false, subtract, use_sub, use_sub,
+				       vram->sub >> 6, false);
+		else
+		{
+			int edge[6];
+			cw_edges(win_line[y0], edge);
+			for (int i = 0; i < 5; i++)
+				if (edge[i] < edge[i + 1])
+				{
+					bool cc = cw_clip_colors_at(r2130, win_line[y0], edge[i]);
+					band_math_span(vram->target >> 11, 256, 1, edge[i], edge[i + 1], y0, y1,
+						       cc ? false : true, subtract, use_sub, use_sub, vram->sub >> 6, false);
+				}
+		}
+		if (!subtract && (!half || use_sub) && IPPU.MaxBrightness != 0xf)
+			apply_brightness_cap(vram->target >> 11, 256, 256, y0, y1);
+
+		/* Blend Even (target[0..256]). */
+		if (!use_sub)
+		{
+			if (!half || !(r2130 & 0xc0))
+				band_math_span(vram->target >> 11, 0, 1, 0, 256, y0, y1, half, subtract, false, false, 0,
+					       false);
+			else if ((r2130 & 0xc0) == 0xc0)
+				band_math_span(vram->target >> 11, 0, 1, 0, 256, y0, y1, false, subtract, false, false, 0,
+					       false);
+			else
+			{
+				int edge[6];
+				cw_edges(win_line[y0], edge);
+				for (int i = 0; i < 5; i++)
+					if (edge[i] < edge[i + 1])
+					{
+						bool cc = cw_clip_colors_at(r2130, win_line[y0], edge[i]);
+						int sx0 = (edge[i] == 0) ? 0 : (edge[i] + 1);
+						int sx1 = (edge[i + 1] + 1 > 256) ? 256 : (edge[i + 1] + 1);
+						band_math_span(vram->target >> 11, 0, 1, sx0, sx1, y0, y1,
+							       cc ? false : true, subtract, false, false, 0, false);
+					}
+			}
+		}
+		else
+		{
+			/* Build MSub in sub[0..256]: Main[m] where Sub[m].sd == 1,
+			 * FixedColour where Sub[m].sd == 0. */
+			gs_copy_rect(vram->sub >> 11, 0x80000000, 0, 256, vram->sub >> 6, 256, 512, y0, y1, 1, 1);
+			p = ad(1);
+			AD(p, 0, GS_REG_TEXFLUSH);
+			band_math_span(vram->target >> 11, 0, 1, 0, 256, y0, y1, half, subtract, true, true,
+				       vram->sub >> 6, true);
+			if (!subtract && IPPU.MaxBrightness != 0xf)
+				apply_brightness_cap(vram->target >> 11, 0, 256, y0, y1);
+		}
+
+		/* Copy finished Even + Odd back to sub[0..512], then stretch Even
+		 * across target[0..512] for the final odd-column interleave below. */
+		p = ad(1);
+		AD(p, 0, GS_REG_TEXFLUSH);
+		gs_copy_rect(vram->sub >> 11, 0, 0, 512, vram->target >> 6, 0, 512, y0, y1, 0, 0);
+		p = ad(1);
+		AD(p, 0, GS_REG_TEXFLUSH);
+		gs_copy_rect(vram->target >> 11, 0, 0, 512, vram->sub >> 6, 0, 256, y0, y1, 0, 0);
 	}
 
-	/* The sub screen as a texture: its pixels where a sub layer drew
-	 * (alpha set), the fixed colour elsewhere. Halving applies only to
-	 * real sub-screen pixels. */
+	/* Odd-column alpha mask on target[0..512], then overwrite odd columns
+	 * with sub[256..512] using DATE=1, DATM=1. */
 	stream_invalidate_state();
-	p = ad(2);
-	AD(p, GS_SET_TEX0(vram->sub >> 6, 512 / 64, GS_PSM_16, 9, 8, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
-	AD(p, 0, GS_REG_TEXFLUSH);
-	for (int pass = 0; pass < (half ? 2 : 1); pass++)
-	{
-		p = ad(7);
-		if (!half)
-			AD(p, GS_SET_TEST(0, 0, 0, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
-		else if (pass == 0) /* sub-screen pixels: alpha >= 0x80 */
-			AD(p, GS_SET_TEST(1, 5, 0x80, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
-		else /* fixed colour: alpha < 0x80 */
-			AD(p, GS_SET_TEST(1, 2, 0x80, 0, 1, 1, 1, ZTST_ALWAYS), GS_REG_TEST);
-		AD(p, (half && pass == 0) ? halved : full, GS_REG_ALPHA);
-		AD(p, GS_SET_PRIM(6, 0, 1, 0, 1, 0, 1, 0, 0), GS_REG_PRIM);
-		AD(p, GS_SET_UV(8, y0 * 16 + 8), GS_REG_UV);
-		AD(p, xyz(0, y0, 0), GS_REG_XYZ2);
-		AD(p, GS_SET_UV(256 * 16 + 8, y1 * 16 + 8), GS_REG_UV);
-		AD(p, xyz(256, y1, 0), GS_REG_XYZ2);
-	}
+	p = ad(12);
+	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0x00FFFFFF), GS_REG_FRAME);
+	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+	AD(p, GS_SET_SCISSOR(0, 511, y0, y1 - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_TEXA(0x00, 0, 0x80), GS_REG_TEXA);
+	AD(p, GS_SET_TEX1(1, 0, 0, 0, 0, 0, 0), GS_REG_TEX1);
+	AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
+	AD(p, GS_SET_TEX0(vram->hires_mask >> 6, 1, GS_PSM_16, 3, 3, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
+	AD(p, GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+	AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
+	AD(p, GS_SET_UV(8, 8), GS_REG_UV);
+	AD(p, xyz(0, y0, 0), GS_REG_XYZ2);
+	AD(p, GS_SET_UV(512 * 16 + 8, (y1 - y0) * 16 + 8), GS_REG_UV);
+	AD(p, xyz(512, y1, 0), GS_REG_XYZ2);
+
+	p = ad(1);
+	AD(p, GS_SET_CLAMP(1, 1, 0, 0, 0, 0), GS_REG_CLAMP);
+	gs_copy_rect(vram->target >> 11, 0, 0, 512, vram->sub >> 6, 256, 512, y0, y1, 1, 1);
+	p = ad(1);
+	AD(p, GS_SET_TEXA(0, 0, 0x80), GS_REG_TEXA);
 }
 
 void S9xGSBandEnd(void)
@@ -1370,8 +2149,13 @@ void S9xGSBandEnd(void)
 	if (cw_band)
 		cw_mask();
 	cw_band = false;
-	band_math();
+	if (band_hires)
+		hires_compose();
+	else
+		band_math();
 	band_active = false;
+	band_hires = false;
+	band_xscale = 1;
 }
 
 /* The band was rendered by the software renderer into GFX.Screen. */
@@ -1516,46 +2300,46 @@ void ps2_gs_overlay_text(int x, int y, const char *s, int width, int height)
 static void overlay_clear(int y0, int y1)
 {
 	for (int y = y0; y < y1; y++)
-		memset(GFX.Screen + y * GFX.RealPPL, 0, 256 * sizeof(uint16));
+		memset(GFX.Screen + y * GFX.RealPPL, 0, 512 * sizeof(uint16));
 }
 
 static void upload_rows(int dbp, int y0, int y1, int width);
 
 /* Four pixels at a time when the row is 8-byte aligned (the R5900 traps
  * on a misaligned load, and GFX.Screen comes from a std::vector). */
-static inline bool row_blank(int y)
+static inline bool row_blank(int y, int width)
 {
 	const uint16 *px = GFX.Screen + y * GFX.RealPPL;
-	if (((unsigned)(uintptr_t)px & 7) == 0)
+	if (((unsigned)(uintptr_t)px & 7) == 0 && (width & 3) == 0)
 	{
 		const u64 *row = (const u64 *)px;
-		for (int i = 0; i < 64; i++)
+		for (int i = 0; i < (width >> 2); i++)
 			if (row[i])
 				return false;
 		return true;
 	}
-	for (int x = 0; x < 256; x++)
+	for (int x = 0; x < width; x++)
 		if (px[x])
 			return false;
 	return true;
 }
 
-static void overlay_strip(int y0, int y1)
+static void overlay_strip(int y0, int y1, int width)
 {
 	/* only the rows that have something on them */
-	while (y0 < y1 && row_blank(y0))
+	while (y0 < y1 && row_blank(y0, width))
 		y0++;
-	while (y1 > y0 && row_blank(y1 - 1))
+	while (y1 > y0 && row_blank(y1 - 1, width))
 		y1--;
 	if (y0 >= y1)
 		return;
 
-	upload_rows(vram->sub >> 6, y0, y1 - 1, 256);
+	upload_rows(vram->sub >> 6, y0, y1 - 1, width);
 	u64 *p = ad(13);
 	AD(p, 0, GS_REG_TEXFLUSH);
 	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
 	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
-	AD(p, GS_SET_SCISSOR(0, 255, y0, y1 - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_SCISSOR(0, width - 1, y0, y1 - 1), GS_REG_SCISSOR);
 	AD(p, GS_SET_TEXA(0x80, 1, 0x80), GS_REG_TEXA); /* black: alpha 0 */
 	AD(p, GS_SET_TEX1(1, 0, 0, 0, 0, 0, 0), GS_REG_TEX1);
 	AD(p, GS_SET_TEX0(vram->sub >> 6, 512 / 64, GS_PSM_16, 9, 8, 1, 1, 0, 0, 0, 0, 0), GS_REG_TEX0);
@@ -1563,8 +2347,8 @@ static void overlay_strip(int y0, int y1)
 	AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
 	AD(p, GS_SET_UV(8, y0 * 16 + 8), GS_REG_UV);
 	AD(p, xyz(0, y0, 0), GS_REG_XYZ2);
-	AD(p, GS_SET_UV(256 * 16 + 8, y1 * 16 + 8), GS_REG_UV);
-	AD(p, xyz(256, y1, 0), GS_REG_XYZ2);
+	AD(p, GS_SET_UV(width * 16 + 8, y1 * 16 + 8), GS_REG_UV);
+	AD(p, xyz(width, y1, 0), GS_REG_XYZ2);
 	z_test = -1;
 }
 
@@ -1581,7 +2365,10 @@ void ps2_gs_frame_begin(bool overlay)
 		ps2_gs_reset();
 	}
 	frame_has_gs = false;
+	frame_double_width = IPPU.DoubleWidthPixels != 0;
 	band_active = false;
+	band_hires = false;
+	band_xscale = 1;
 	sw_band_count = 0;
 	const char *reason = ps2_gs_stats.sw_reason;
 	unsigned cmp_pixels = ps2_gs_stats.cmp_pixels, cmp_frames = ps2_gs_stats.cmp_frames;
@@ -1626,7 +2413,7 @@ static void compare(int width, int height)
 	static uint16 *back = NULL;
 	if (!back)
 		back = (uint16 *)memalign(64, 512 * 240 * 2);
-	if (!back || width != 256 || height > 240)
+	if (!back || (width != 256 && width != 512) || height > 240)
 		return;
 
 	stream_send();
@@ -1637,12 +2424,12 @@ static void compare(int width, int height)
 		return;
 
 	unsigned diff = 0, first_x = 0, first_y = 0, sw = 0, gs = 0, rows = 0;
-	unsigned min_x = 255, max_x = 0, max_y = 0;
+	unsigned min_x = (unsigned)(width - 1), max_x = 0, max_y = 0;
 	for (int y = 0; y < height; y++)
 	{
 		const uint16 *a = GFX.Screen + y * GFX.RealPPL, *b = back + y * 512;
 		unsigned row = 0;
-		for (int x = 0; x < 256; x++)
+		for (int x = 0; x < width; x++)
 			if ((a[x] ^ b[x]) & 0x7FFF)
 			{
 				if (!diff && !row)
@@ -1667,22 +2454,22 @@ static void compare(int width, int height)
 		reported++;
 		char line[200];
 		snprintf(line, sizeof(line),
-			 "GSCMP frame %u: %u pixels differ in %u rows, box x %u-%u y %u-%u; first at %u,%u software %04x gs %04x (mode %d, %u gs bands, %u sw)",
+			 "GSCMP frame %u: %u pixels differ in %u rows, box x %u-%u y %u-%u; first at %u,%u software %04x gs %04x (mode %d, w %d, %u gs bands, %u sw)",
 			 frame, diff, rows, min_x, max_x, first_y, max_y, first_x, first_y, sw, gs, PPU.BGMode,
-			 ps2_gs_stats.gs_bands, ps2_gs_stats.sw_bands);
+			 width, ps2_gs_stats.gs_bands, ps2_gs_stats.sw_bands);
 		printf("%s\n", line);
 		ps2_net_log(line);
 		if (reported <= 3)
 		{
-			/* the row of the first difference, 16 pixels from it */
+			/* the row of the first difference, 12 pixels from it */
 			char *o = line;
 			o += sprintf(o, "GSCMP row %u from x=%u sw:", first_y, first_x & ~7u);
-			for (unsigned x = first_x & ~7u; x < (first_x & ~7u) + 12 && x < 256; x++)
+			for (unsigned x = first_x & ~7u; x < (first_x & ~7u) + 12 && x < (unsigned)width; x++)
 				o += sprintf(o, " %04x", GFX.Screen[first_y * GFX.RealPPL + x] & 0x7FFF);
 			printf("%s\n", line);
 			o = line;
 			o += sprintf(o, "GSCMP row %u from x=%u gs:", first_y, first_x & ~7u);
-			for (unsigned x = first_x & ~7u; x < (first_x & ~7u) + 12 && x < 256; x++)
+			for (unsigned x = first_x & ~7u; x < (first_x & ~7u) + 12 && x < (unsigned)width; x++)
 				o += sprintf(o, " %04x", back[first_y * 512 + x]);
 			printf("%s\n", line);
 		}
@@ -1698,7 +2485,7 @@ static void compare(int width, int height)
 }
 
 /* Debug: a checksum of the picture in GS memory, for comparing two runs. */
-static void picture_crc(int height)
+static void picture_crc(int width, int height)
 {
 	static uint16 *back = NULL;
 	if (!back)
@@ -1712,7 +2499,7 @@ static void picture_crc(int height)
 		return;
 	uint32 h = 2166136261u;
 	for (int y = 0; y < height; y++)
-		for (int x = 0; x < 256; x++)
+		for (int x = 0; x < width; x++)
 			h = (h ^ (back[y * 512 + x] & 0x7fff)) * 16777619u;
 	char line[240];
 	snprintf(line, sizeof(line), "GSCRC %u %08x", (unsigned)IPPU.TotalEmulatedFrames, (unsigned)h);
@@ -1722,10 +2509,10 @@ static void picture_crc(int height)
 	{
 		/* Every pixel of this one frame, 48 to a line. */
 		for (int y = 0; y < height; y++)
-			for (int x = 0; x < 256; x += 48)
+			for (int x = 0; x < width; x += 48)
 			{
 				int n = snprintf(line, sizeof(line), "GSPIX %d %d", y, x);
-				for (int i = x; i < x + 48 && i < 256; i++)
+				for (int i = x; i < x + 48 && i < width; i++)
 					n += snprintf(line + n, sizeof(line) - n, " %04x", back[y * 512 + i] & 0x7fff);
 				printf("%s\n", line);
 			}
@@ -1738,7 +2525,7 @@ bool ps2_gs_frame_picture(int width, int height)
 	if (!frame_open)
 		return false;
 	frame_open = false;
-	if (!frame_has_gs || width != 256)
+	if (!frame_has_gs || (width != 256 && width != 512) || height > 240)
 		return false; /* a software frame: GFX.Screen has all of it */
 	frame_is_gs = true;
 
@@ -1747,7 +2534,7 @@ bool ps2_gs_frame_picture(int width, int height)
 	if (ps2_gs_compare)
 		compare(width, height);
 	if (ps2_gs_crc && IPPU.TotalEmulatedFrames % 10 == 0)
-		picture_crc(height);
+		picture_crc(width, height);
 	return true;
 }
 
@@ -1761,7 +2548,7 @@ void ps2_gs_frame_end(int width, int height)
 	if (frame_overlay)
 	{
 		int y0 = height > OVERLAY_BOTTOM ? height - OVERLAY_BOTTOM : 0;
-		overlay_strip(y0, height);
+		overlay_strip(y0, height, width);
 	}
 
 	/* The frame's last commands present it (ps2_video.cpp). */
@@ -1786,6 +2573,9 @@ void ps2_gs_reset(void)
 	memset(S9xGSTileValid4, 0, sizeof(S9xGSTileValid4));
 	memset(S9xGSTileValid8, 0, sizeof(S9xGSTileValid8));
 	clut_valid = false;
+	extbg_valid = false;
+	dc_brightness = -1;
+	hires_mask_valid = false;
 	m7_valid = false;
 	font_valid = false;
 }

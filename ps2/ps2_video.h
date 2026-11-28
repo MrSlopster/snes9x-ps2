@@ -54,6 +54,9 @@ struct Ps2GsVram
 	int atlas4;  /* 512 x 512 PSMT4: 4bpp tiles */
 	int atlas8;  /* 512 x 256 PSMT8: 8bpp tiles */
 	int clut[4]; /* palettes, 16 GS blocks each (see ps2_gs.cpp) */
+	int clut_dc[8];    /* 8 x 256-entry direct-colour CLUTs (16x16 PSMCT16, page-aligned) */
+	int clut_extbg[2]; /* Mode 7 EXTBG priority-0 and priority-1 256-entry CLUTs */
+	int hires_mask;    /* 8 x 8 PSMCT16 even/odd column alpha mask */
 	int m7;      /* 1024 x 1024 PSMT8: the Mode 7 map, or <= 0 if it did not fit */
 };
 void ps2_video_set_gs_layout(int on); /* re-lays out VRAM, clears the screen */

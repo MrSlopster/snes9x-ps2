@@ -10,5 +10,9 @@
 void S9xInitTileRenderer (void);
 void S9xSelectTileRenderers (int, bool8, bool8);
 void S9xSelectTileConverter (int, bool8, bool8, bool8);
+#ifdef _EE
+uint8 S9xConvertTile2 (uint8 *pCache, uint32 TileAddr, uint32 Tile);
+uint8 S9xConvertTile4 (uint8 *pCache, uint32 TileAddr, uint32 Tile);
+#endif
 
 #endif

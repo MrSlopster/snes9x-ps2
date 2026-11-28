@@ -237,6 +237,18 @@ namespace {
 
 } // anonymous namespace
 
+#ifdef _EE
+uint8 S9xConvertTile2 (uint8 *pCache, uint32 TileAddr, uint32 Tile)
+{
+	return ConvertTile2(pCache, TileAddr, Tile);
+}
+
+uint8 S9xConvertTile4 (uint8 *pCache, uint32 TileAddr, uint32 Tile)
+{
+	return ConvertTile4(pCache, TileAddr, Tile);
+}
+#endif
+
 void S9xInitTileRenderer (void)
 {
 	int	i;
