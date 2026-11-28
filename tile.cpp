@@ -24,9 +24,77 @@ namespace {
 			p2 |= pixbit[(i)][pix & 0xf]; \
 		}
 
+#ifdef _MIPS_ARCH_R5900
+	/* R5900 128-bit MMI bitplane transpose: loads 16-byte bitplane pairs
+	 * with lq, extracts 8-row pixel columns in 64-bit GPRs (zero LUT loads,
+	 * zero D-cache footprint), and transposes all 8x8 pixels into pCache
+	 * with pextlb/pextlh/pextlw + 4x sq. */
+	static alwaysinline void mmi_split_bp_pair(const uint8 *tp16, uint64 &bp0, uint64 &bp1)
+	{
+		uint64 mask = 0x00ff00ff00ff00ffULL;
+		__asm__ __volatile__(
+			"pcpyld %0, %2, %2\n\t"
+			"lq     $8, 0(%3)\n\t"
+			"pand   $9, $8, %0\n\t"
+			"psrlh  $10, $8, 8\n\t"
+			"ppacb  $8, $10, $9\n\t"
+			"daddu  %0, $8, $0\n\t"
+			"pcpyud %1, $8, $8\n\t"
+			: "=&r"(bp0), "=&r"(bp1)
+			: "r"(mask), "r"(tp16)
+			: "$8", "$9", "$10");
+	}
+
+	static alwaysinline void mmi_store_cols_8x8(uint8 *dst64, uint64 c0, uint64 c1, uint64 c2, uint64 c3,
+						    uint64 c4, uint64 c5, uint64 c6, uint64 c7)
+	{
+		__asm__ __volatile__(
+			"pextlb $8,  %2, %1\n\t"
+			"pextlb $9,  %4, %3\n\t"
+			"pextlb $10, %6, %5\n\t"
+			"pextlb $11, %8, %7\n\t"
+			"pextlh $12, $9,  $8\n\t"
+			"pextuh $13, $9,  $8\n\t"
+			"pextlh $14, $11, $10\n\t"
+			"pextuh $15, $11, $10\n\t"
+			"pextlw $8,  $14, $12\n\t"
+			"pextuw $9,  $14, $12\n\t"
+			"pextlw $10, $15, $13\n\t"
+			"pextuw $11, $15, $13\n\t"
+			"sq     $8,   0(%0)\n\t"
+			"sq     $9,  16(%0)\n\t"
+			"sq     $10, 32(%0)\n\t"
+			"sq     $11, 48(%0)\n\t"
+			:
+			: "r"(dst64), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(c4), "r"(c5), "r"(c6), "r"(c7)
+			: "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "memory");
+	}
+#endif
+
 	uint8 ConvertTile2 (uint8 *pCache, uint32 TileAddr, uint32)
 	{
 		uint8	*tp      = &Memory.VRAM[TileAddr];
+#ifdef _MIPS_ARCH_R5900
+		if (__builtin_expect((((uintptr_t)tp | (uintptr_t)pCache) & 15u) == 0, 1))
+		{
+			uint64 b0, b1;
+			mmi_split_bp_pair(tp, b0, b1);
+			if ((b0 | b1) == 0)
+				return BLANK_TILE;
+			const uint64 m0 = 0x0101010101010101ULL;
+			const uint64 m1 = 0x0202020202020202ULL;
+			uint64 c0 = ((b0 >> 7) & m0) | ((b1 >> 6) & m1);
+			uint64 c1 = ((b0 >> 6) & m0) | ((b1 >> 5) & m1);
+			uint64 c2 = ((b0 >> 5) & m0) | ((b1 >> 4) & m1);
+			uint64 c3 = ((b0 >> 4) & m0) | ((b1 >> 3) & m1);
+			uint64 c4 = ((b0 >> 3) & m0) | ((b1 >> 2) & m1);
+			uint64 c5 = ((b0 >> 2) & m0) | ((b1 >> 1) & m1);
+			uint64 c6 = ((b0 >> 1) & m0) | (b1 & m1);
+			uint64 c7 = (b0 & m0) | ((b1 << 1) & m1);
+			mmi_store_cols_8x8(pCache, c0, c1, c2, c3, c4, c5, c6, c7);
+			return TRUE;
+		}
+#endif
 		uint32			*p       = (uint32 *) pCache;
 		uint32			non_zero = 0;
 		uint8			line;
@@ -50,6 +118,30 @@ namespace {
 	uint8 ConvertTile4 (uint8 *pCache, uint32 TileAddr, uint32)
 	{
 		uint8	*tp      = &Memory.VRAM[TileAddr];
+#ifdef _MIPS_ARCH_R5900
+		if (__builtin_expect((((uintptr_t)tp | (uintptr_t)pCache) & 15u) == 0, 1))
+		{
+			uint64 b0, b1, b2, b3;
+			mmi_split_bp_pair(tp, b0, b1);
+			mmi_split_bp_pair(tp + 16, b2, b3);
+			if ((b0 | b1 | b2 | b3) == 0)
+				return BLANK_TILE;
+			const uint64 m0 = 0x0101010101010101ULL;
+			const uint64 m1 = 0x0202020202020202ULL;
+			const uint64 m2 = 0x0404040404040404ULL;
+			const uint64 m3 = 0x0808080808080808ULL;
+			uint64 c0 = ((b0 >> 7) & m0) | ((b1 >> 6) & m1) | ((b2 >> 5) & m2) | ((b3 >> 4) & m3);
+			uint64 c1 = ((b0 >> 6) & m0) | ((b1 >> 5) & m1) | ((b2 >> 4) & m2) | ((b3 >> 3) & m3);
+			uint64 c2 = ((b0 >> 5) & m0) | ((b1 >> 4) & m1) | ((b2 >> 3) & m2) | ((b3 >> 2) & m3);
+			uint64 c3 = ((b0 >> 4) & m0) | ((b1 >> 3) & m1) | ((b2 >> 2) & m2) | ((b3 >> 1) & m3);
+			uint64 c4 = ((b0 >> 3) & m0) | ((b1 >> 2) & m1) | ((b2 >> 1) & m2) | (b3 & m3);
+			uint64 c5 = ((b0 >> 2) & m0) | ((b1 >> 1) & m1) | (b2 & m2) | ((b3 << 1) & m3);
+			uint64 c6 = ((b0 >> 1) & m0) | (b1 & m1) | ((b2 << 1) & m2) | ((b3 << 2) & m3);
+			uint64 c7 = (b0 & m0) | ((b1 << 1) & m1) | ((b2 << 2) & m2) | ((b3 << 3) & m3);
+			mmi_store_cols_8x8(pCache, c0, c1, c2, c3, c4, c5, c6, c7);
+			return TRUE;
+		}
+#endif
 		uint32			*p       = (uint32 *) pCache;
 		uint32			non_zero = 0;
 		uint8			line;
@@ -75,6 +167,44 @@ namespace {
 	uint8 ConvertTile8 (uint8 *pCache, uint32 TileAddr, uint32)
 	{
 		uint8	*tp      = &Memory.VRAM[TileAddr];
+#ifdef _MIPS_ARCH_R5900
+		if (__builtin_expect((((uintptr_t)tp | (uintptr_t)pCache) & 15u) == 0, 1))
+		{
+			uint64 b0, b1, b2, b3, b4, b5, b6, b7;
+			mmi_split_bp_pair(tp, b0, b1);
+			mmi_split_bp_pair(tp + 16, b2, b3);
+			mmi_split_bp_pair(tp + 32, b4, b5);
+			mmi_split_bp_pair(tp + 48, b6, b7);
+			if ((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) == 0)
+				return BLANK_TILE;
+			const uint64 m0 = 0x0101010101010101ULL;
+			const uint64 m1 = 0x0202020202020202ULL;
+			const uint64 m2 = 0x0404040404040404ULL;
+			const uint64 m3 = 0x0808080808080808ULL;
+			const uint64 m4 = 0x1010101010101010ULL;
+			const uint64 m5 = 0x2020202020202020ULL;
+			const uint64 m6 = 0x4040404040404040ULL;
+			const uint64 m7 = 0x8080808080808080ULL;
+			uint64 c0 = ((b0 >> 7) & m0) | ((b1 >> 6) & m1) | ((b2 >> 5) & m2) | ((b3 >> 4) & m3) |
+				    ((b4 >> 3) & m4) | ((b5 >> 2) & m5) | ((b6 >> 1) & m6) | (b7 & m7);
+			uint64 c1 = ((b0 >> 6) & m0) | ((b1 >> 5) & m1) | ((b2 >> 4) & m2) | ((b3 >> 3) & m3) |
+				    ((b4 >> 2) & m4) | ((b5 >> 1) & m5) | (b6 & m6) | ((b7 << 1) & m7);
+			uint64 c2 = ((b0 >> 5) & m0) | ((b1 >> 4) & m1) | ((b2 >> 3) & m2) | ((b3 >> 2) & m3) |
+				    ((b4 >> 1) & m4) | (b5 & m5) | ((b6 << 1) & m6) | ((b7 << 2) & m7);
+			uint64 c3 = ((b0 >> 4) & m0) | ((b1 >> 3) & m1) | ((b2 >> 2) & m2) | ((b3 >> 1) & m3) |
+				    (b4 & m4) | ((b5 << 1) & m5) | ((b6 << 2) & m6) | ((b7 << 3) & m7);
+			uint64 c4 = ((b0 >> 3) & m0) | ((b1 >> 2) & m1) | ((b2 >> 1) & m2) | (b3 & m3) |
+				    ((b4 << 1) & m4) | ((b5 << 2) & m5) | ((b6 << 3) & m6) | ((b7 << 4) & m7);
+			uint64 c5 = ((b0 >> 2) & m0) | ((b1 >> 1) & m1) | (b2 & m2) | ((b3 << 1) & m3) |
+				    ((b4 << 2) & m4) | ((b5 << 3) & m5) | ((b6 << 4) & m6) | ((b7 << 5) & m7);
+			uint64 c6 = ((b0 >> 1) & m0) | (b1 & m1) | ((b2 << 1) & m2) | ((b3 << 2) & m3) |
+				    ((b4 << 3) & m4) | ((b5 << 4) & m5) | ((b6 << 5) & m6) | ((b7 << 6) & m7);
+			uint64 c7 = (b0 & m0) | ((b1 << 1) & m1) | ((b2 << 2) & m2) | ((b3 << 3) & m3) |
+				    ((b4 << 4) & m4) | ((b5 << 5) & m5) | ((b6 << 6) & m6) | ((b7 << 7) & m7);
+			mmi_store_cols_8x8(pCache, c0, c1, c2, c3, c4, c5, c6, c7);
+			return TRUE;
+		}
+#endif
 		uint32			*p       = (uint32 *) pCache;
 		uint32			non_zero = 0;
 		uint8			line;

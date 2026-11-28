@@ -583,15 +583,41 @@ static bool frame_open = false;
 /* Sprite tiles are collected and emitted in reverse: the core draws them
  * first-wins (a depth trick the GS cannot do: test one value, write
  * another); drawn last-wins in reverse order, with no depth test, the
- * same sprite ends up on top carrying its own priority. */
-struct TileRec
+ * same sprite ends up on top carrying its own priority.
+ * Packed into a single 16-byte quadword (down from 48 bytes) so 4 sprite
+ * tiles fit in one 64-byte R5900 D-cache line. */
+struct alignas(16) TileRec
 {
-	u64 tex0, rgbaq;
-	u64 r[TILE_REGS];
+	u32 uv0, uv1;
+	int16 x0, x1;
+	uint8 y0, dy;
+	uint8 z;
+	uint8 flags; /* bits 0..3: 4bpp palette 0..15, bit 4: clip_black, bit 5: alpha_80 */
 };
+static_assert(sizeof(TileRec) == 16, "TileRec must be 16 bytes");
 #define OBJ_MAX 8192
 static TileRec *obj_recs;
 static unsigned obj_count;
+
+#ifdef _MIPS_ARCH_R5900
+/* Write a 128-bit quadword (lo64 at sp[0], hi64 at sp[1]) via sq so UCAB
+ * bursts stay whole 128-bit beats. */
+static alwaysinline void sq_pair(u64 *dst, u64 lo, u64 hi)
+{
+	__asm__ __volatile__(
+		"pcpyld $8, %2, %1\n\t"
+		"sq     $8, 0(%0)\n\t"
+		:
+		: "r"(dst), "r"(lo), "r"(hi)
+		: "$8", "memory");
+}
+#else
+static alwaysinline void sq_pair(u64 *dst, u64 lo, u64 hi)
+{
+	dst[0] = lo;
+	dst[1] = hi;
+}
+#endif
 
 /* Software bands of a frame that also has GS bands: uploaded at the end. */
 static struct
@@ -842,10 +868,8 @@ static inline void mosaic_rect_emit(int x0, int y0, int x1, int y1, unsigned z, 
 		run_count = 0;
 	}
 	u64 rgbaq = (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
-	sp[0] = rgbaq;
-	sp[1] = xyz(x0, y0, z);
-	sp[2] = rgbaq;
-	sp[3] = xyz(x1, y1, z);
+	sq_pair(sp + 0, rgbaq, xyz(x0, y0, z));
+	sq_pair(sp + 2, rgbaq, xyz(x1, y1, z));
 	sp += FLAT_REGS;
 	if (++run_count == 0x7FFF || sp > send_limit)
 		run_close();
@@ -953,10 +977,8 @@ static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u6
 		sp += 2;
 		run_count = 0;
 	}
-	sp[0] = uv0;
-	sp[1] = xyz0;
-	sp[2] = uv1;
-	sp[3] = xyz1;
+	sq_pair(sp + 0, uv0, xyz0);
+	sq_pair(sp + 2, uv1, xyz1);
 	sp += TILE_REGS;
 	if (++run_count == 0x7FFF || sp > send_limit)
 		run_close();
@@ -970,10 +992,17 @@ void S9xGSOBJEnd(void)
 	if (!obj_count)
 		return;
 	set_ztest(ZTST_ALWAYS);
+	const u64 base_tex0 = atlas[1].tex0;
+	const int clut0 = vram->clut[0] >> 6;
 	for (unsigned i = obj_count; i-- > 0;)
 	{
 		const TileRec &t = obj_recs[i];
-		tile_emit(t.tex0, t.rgbaq, t.r[0], t.r[1], t.r[2], t.r[3]);
+		int cbp = clut0 + (t.flags & 15);
+		unsigned c = (t.flags & 0x10) ? 0 : 0x808080;
+		unsigned alpha = (t.flags & 0x20) ? 0x80 : 0x40;
+		u64 tex0 = base_tex0 | ((u64)cbp << 37);
+		u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+		tile_emit(tex0, rgbaq, (u64)t.uv0, xyz(t.x0, t.y0, t.z), (u64)t.uv1, xyz(t.x1, t.y0 + t.dy, t.z));
 	}
 	run_close();
 }
@@ -1125,37 +1154,33 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 		v1 = v0 + (int)LineCount * 16;
 	}
 
-	int cbp = tile_cbp(Tile);
-	u64 tex0 = a.tex0 | ((u64)cbp << 37);
-	/* Vertex colour: 0x80 = texture unchanged, 0 = black (colour window).
-	 * Vertex alpha: 0x80 leaves the texel's alpha alone, and so sets the
-	 * frame buffer's alpha bit = "colour math applies here"; 0x40 clears
-	 * it but still passes the alpha test. */
-	unsigned c = GFX.ClipColors ? 0 : 0x808080;
-	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
-	u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
-	u64 uv0 = GS_SET_UV(u0, v0);
-	u64 xyz0 = xyz(x0, y, GFX.Z2);
-	u64 uv1 = GS_SET_UV(u1, v1);
-	u64 xyz1 = xyz(x1, y + (int)LineCount, GFX.Z2);
 	ps2_gs_stats.tiles++;
-
 	if (in_obj)
 	{
 		if (obj_count < OBJ_MAX)
 		{
+			unsigned base = ((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette;
+			uint8 flags = (uint8)(((base >> 4) & 15) | (GFX.ClipColors ? 0x10 : 0) | ((screen_sub || math) ? 0x20 : 0));
 			TileRec &t = obj_recs[obj_count++];
-			t.tex0 = tex0;
-			t.rgbaq = rgbaq;
-			t.r[0] = uv0;
-			t.r[1] = xyz0;
-			t.r[2] = uv1;
-			t.r[3] = xyz1;
+			t.uv0 = (u32)GS_SET_UV(u0, v0);
+			t.uv1 = (u32)GS_SET_UV(u1, v1);
+			t.x0 = (int16)x0;
+			t.x1 = (int16)x1;
+			t.y0 = (uint8)y;
+			t.dy = (uint8)LineCount;
+			t.z = (uint8)GFX.Z2;
+			t.flags = flags;
 		}
 		return;
 	}
+	int cbp = tile_cbp(Tile);
+	u64 tex0 = a.tex0 | ((u64)cbp << 37);
+	unsigned c = GFX.ClipColors ? 0 : 0x808080;
+	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+	u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
 	set_ztest(ZTST_GREATER);
-	tile_emit(tex0, rgbaq, uv0, xyz0, uv1, xyz1);
+	tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x0, y, GFX.Z2), GS_SET_UV(u1, v1),
+		  xyz(x1, y + (int)LineCount, GFX.Z2));
 }
 
 /* Mosaic pixel block (DrawMosaicPixel16): parameter order is
@@ -1253,7 +1278,9 @@ static inline u64 st(float s, float t)
 	return (u64)a.u | ((u64)b.u << 32);
 }
 
-/* The part [i0, i1) of [0, n) where c0 + d * i lies in [0, M7_LIMIT). */
+/* The part [i0, i1) of [0, n) where c0 + d * i lies in [0, M7_LIMIT).
+ * Uses 32-bit hardware division (|M7_LIMIT - c0 + d| < 9e7 << INT32_MAX),
+ * avoiding ~120-cycle software __divdi3 calls on R5900. */
 static void m7_inside(int c0, int d, int n, int &i0, int &i1)
 {
 	if (d == 0)
@@ -1262,27 +1289,27 @@ static void m7_inside(int c0, int d, int n, int &i0, int &i1)
 			i1 = i0; /* empty */
 		return;
 	}
-	/* first i with c >= 0 (d > 0) or c < LIMIT (d < 0); first i past the other end */
-	long long lo, hi;
+	int lo, hi;
 	if (d > 0)
 	{
-		lo = c0 >= 0 ? 0 : (-(long long)c0 + d - 1) / d;
-		hi = c0 >= M7_LIMIT ? 0 : ((long long)M7_LIMIT - c0 + d - 1) / d;
+		lo = c0 >= 0 ? 0 : (-c0 + d - 1) / d;
+		hi = c0 >= M7_LIMIT ? 0 : (M7_LIMIT - c0 + d - 1) / d;
 	}
 	else
 	{
-		lo = c0 < M7_LIMIT ? 0 : ((long long)c0 - M7_LIMIT) / -d + 1;
-		hi = c0 < 0 ? 0 : (long long)c0 / -d + 1;
+		int nd = -d;
+		lo = c0 < M7_LIMIT ? 0 : (c0 - M7_LIMIT) / nd + 1;
+		hi = c0 < 0 ? 0 : c0 / nd + 1;
 	}
 	if (lo > i0)
-		i0 = (int)(lo > n ? n : lo);
+		i0 = lo > n ? n : lo;
 	if (hi < i1)
-		i1 = (int)(hi < 0 ? 0 : hi);
+		i1 = hi < 0 ? 0 : hi;
 	if (i1 < i0)
 		i1 = i0;
 }
 
-static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t0, float s1, float t1)
+static inline void m7_strip_st64(int x0, int x1, int y, unsigned z, u64 st0, u64 st1)
 {
 	/* Triangle strip: XYZ3 for vertices 0 & 1 (no kick, starts a fresh
 	 * strip cleanly without re-emitting PRIM), XYZ2 for vertices 2 & 3. */
@@ -1297,19 +1324,45 @@ static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t
 		sp += 2;
 		run_count = 0;
 	}
-	u64 st0 = st(s0, t0), st1 = st(s1, t1);
-	sp[0] = st0;
-	sp[1] = xyz(x0, y, z);
-	sp[2] = st1;
-	sp[3] = xyz(x1, y, z);
-	sp[4] = st0;
-	sp[5] = xyz(x0, y + 1, z);
-	sp[6] = st1;
-	sp[7] = xyz(x1, y + 1, z);
+	sq_pair(sp + 0, st0, xyz(x0, y, z));
+	sq_pair(sp + 2, st1, xyz(x1, y, z));
+	sq_pair(sp + 4, st0, xyz(x0, y + 1, z));
+	sq_pair(sp + 6, st1, xyz(x1, y + 1, z));
 	sp += M7_REGS;
 	if (++run_count == 0x7FFF || sp > send_limit)
 		run_close();
 }
+
+static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t0, float s1, float t1)
+{
+	m7_strip_st64(x0, x1, y, z, st(s0, t0), st(s1, t1));
+}
+
+#ifdef _MIPS_ARCH_R5900
+/* VU0 Macro (COP2) 4-wide int->float + 2^-19 scale for Mode 7 scanline STs:
+ * converts all four (2*coord + 1) integers in parallel via vitof0.xyzw +
+ * vmulx.xyzw and bursts four 128-bit quadwords straight into UCAB. */
+static inline void m7_strip_vu0(int x0, int x1, int y, unsigned z, int sx0, int ty0, int sx1, int ty1)
+{
+	u64 st0, st1;
+	u32 scale_bits = 0x36000000u; /* 2^-19 = 0.5f / M7_LIMIT */
+	__asm__ __volatile__(
+		"pextlw      $8,  %3,  %2\n\t"
+		"pextlw      $9,  %5,  %4\n\t"
+		"pcpyld      $8,  $9,  $8\n\t"
+		"qmtc2       %6,  $vf1\n\t"
+		"qmtc2       $8,  $vf4\n\t"
+		"vitof0.xyzw $vf4, $vf4\n\t"
+		"vmulx.xyzw  $vf4, $vf4, $vf1\n\t"
+		"qmfc2.i     $8,  $vf4\n\t"
+		"daddu       %0,  $8,  $0\n\t"
+		"pcpyud      %1,  $8,  $8\n\t"
+		: "=&r"(st0), "=&r"(st1)
+		: "r"(sx0), "r"(ty0), "r"(sx1), "r"(ty1), "r"(scale_bits)
+		: "$8", "$9");
+	m7_strip_st64(x0, x1, y, z, st0, st1);
+}
+#endif
 
 static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math, int cbp)
 {
@@ -1370,24 +1423,35 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 		int X0 = l->MatrixA * startx + ((l->MatrixA * xx) & ~63) + BB;
 		int Y0 = l->MatrixC * startx + ((l->MatrixC * xx) & ~63) + DD;
 
+#ifndef _MIPS_ARCH_R5900
 		/* Pixel i of the span reads the texel at floor((X0 + aa * i) / 256).
 		 * Half a 1/256 step is added so interpolation error cannot pull an
 		 * exact value under its texel boundary. */
 		const float scale = 1.0f / (float)M7_LIMIT;
 		#define M7_S(i) (((float)(X0 + aa * (i)) + 0.5f - xbase) * scale)
 		#define M7_T(i) (((float)(Y0 + cc * (i)) + 0.5f - ybase) * scale)
+#endif
 
 		if (!repeat)
 		{
 			/* Wrapping: bring the span near the origin (texture
 			 * coordinates lose precision far from it). */
 			int xmin = aa < 0 ? X0 + aa * n : X0, ymin = cc < 0 ? Y0 + cc * n : Y0;
+#ifdef _MIPS_ARCH_R5900
+			int xb = (xmin >> 18) << 18, yb = (ymin >> 18) << 18;
+			m7_strip_vu0((int)Left * xs, (int)Right * xs, (int)Line, z,
+				     ((X0 - xb) << 1) + 1, ((Y0 - yb) << 1) + 1,
+				     ((X0 + aa * n - xb) << 1) + 1, ((Y0 + cc * n - yb) << 1) + 1);
+#else
 			float xbase = (float)((xmin >> 18) << 18), ybase = (float)((ymin >> 18) << 18);
 			m7_strip((int)Left * xs, (int)Right * xs, (int)Line, z, M7_S(0), M7_T(0), M7_S(n), M7_T(n));
+#endif
 			continue;
 		}
 
+#ifndef _MIPS_ARCH_R5900
 		const float xbase = 0, ybase = 0;
+#endif
 		int i0 = 0, i1 = n;
 		m7_inside(X0, aa, n, i0, i1);
 		m7_inside(Y0, cc, n, i0, i1);
@@ -1401,7 +1465,13 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 				AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
 				on_map_texture = true;
 			}
+#ifdef _MIPS_ARCH_R5900
+			m7_strip_vu0(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z,
+				     ((X0 + aa * i0) << 1) + 1, ((Y0 + cc * i0) << 1) + 1,
+				     ((X0 + aa * i1) << 1) + 1, ((Y0 + cc * i1) << 1) + 1);
+#else
 			m7_strip(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z, M7_S(i0), M7_T(i0), M7_S(i1), M7_T(i1));
+#endif
 		}
 		if (repeat == 3 && (i0 > 0 || i1 < n))
 		{
