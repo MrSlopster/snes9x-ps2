@@ -22,6 +22,28 @@
  * direct-page, stack and low-RAM access. Upper WRAM ($2000-$1FFFF) stays
  * in Memory.RAM; save states copy the 8 KB back and forth. */
 #define S9xLowWRAM ((uint8 *) 0x70002000)
+extern "C" void ps2_jit_wram_write_hit(uint32_t page);
+extern "C" void ps2_jit_wram_write_hit_addr16(uint32_t addr24);
+static inline void S9xJitCheckWRAMWrite(uint32_t addr24)
+{
+	if (__builtin_expect((addr24 >> 17) == 0x3Fu, 0))
+	{
+		uint32_t page = (addr24 >> 10) & 0x7Fu;
+		if (__builtin_expect(((const uint8_t *)0x70001F40u)[page] != 0, 0))
+			ps2_jit_wram_write_hit(page);
+	}
+}
+static inline void S9xJitCheckWRAMWrite16(uint32_t addr24)
+{
+	if (__builtin_expect((addr24 >> 17) == 0x3Fu, 0))
+	{
+		uint32_t p0 = (addr24 >> 10) & 0x7Fu;
+		uint32_t p1 = ((addr24 + 1u) >> 10) & 0x7Fu;
+		const uint8_t *wcode = (const uint8_t *)0x70001F40u;
+		if (__builtin_expect((wcode[p0] | wcode[p1]) != 0, 0))
+			ps2_jit_wram_write_hit_addr16(addr24);
+	}
+}
 #elif defined(_EE)
 #define S9xLowWRAM (Memory.RAM)
 #endif

@@ -612,7 +612,12 @@ static inline void REGISTER_2180 (uint8 Byte)
 	if (a < 0x2000)
 		S9xLowWRAM[a] = Byte;
 	else
+	{
 		Memory.RAM[a] = Byte;
+		uint32 page = (a >> 10) & 0x7fu;
+		if (__builtin_expect(((const uint8 *)0x70001F40u)[page] != 0, 0))
+			ps2_jit_wram_write_hit(page);
+	}
 #else
 	Memory.RAM[PPU.WRAM++] = Byte;
 #endif

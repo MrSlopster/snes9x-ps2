@@ -410,8 +410,8 @@ void S9xIdleLoopReset(void)
 	known.valid = false;
 	memset(kind_cache, 0, sizeof(kind_cache));
 #ifdef _MIPS_ARCH_R5900
-	extern void ps2_jit_reset(void);
-	ps2_jit_reset();
+	extern void ps2_jit_full_reset(void);
+	ps2_jit_full_reset();
 #endif
 #ifdef ORACLE_IDLE_STATS
 	extern void ps2_idle_shadow_reset(void);
@@ -513,8 +513,16 @@ static bool crossing_is_inert(int32 c, int32 *end)
 		case HC_HDMA_INIT_EVENT:
 			if (CPU.V_Counter == 0)
 				return false;
-			which = HC_RENDER_EVENT;
-			next = Timings.RenderPos;
+			if (CPU.V_Counter <= SNES_HEIGHT_EXTENDED)
+			{
+				which = HC_RENDER_EVENT;
+				next = Timings.RenderPos;
+			}
+			else
+			{
+				which = HC_WRAM_REFRESH_EVENT;
+				next = Timings.WRAMRefreshPos;
+			}
 			break;
 		case HC_RENDER_EVENT:
 			which = HC_WRAM_REFRESH_EVENT;
@@ -522,8 +530,16 @@ static bool crossing_is_inert(int32 c, int32 *end)
 			break;
 		case HC_WRAM_REFRESH_EVENT:
 			at += SNES_WRAM_REFRESH_CYCLES;
-			which = HC_HBLANK_START_EVENT;
-			next = Timings.HBlankStart;
+			if (CPU.V_Counter > SNES_HEIGHT_EXTENDED)
+			{
+				which = HC_HCOUNTER_MAX_EVENT;
+				next = Timings.H_Max;
+			}
+			else
+			{
+				which = HC_HDMA_START_EVENT;
+				next = Timings.HDMAStart;
+			}
 			break;
 		default: /* HC_HCOUNTER_MAX_EVENT */
 			return false;

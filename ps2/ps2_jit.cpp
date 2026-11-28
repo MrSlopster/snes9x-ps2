@@ -33,14 +33,15 @@ extern bool S9xIdleLoopBlocksJit(uint32 pbpc);
 #define SPR_CPU(f)   ((int)(0x0040 + offsetof(SCPUState, f)))
 #define SPR_TIM(f)   ((int)(0x0090 + offsetof(STimings, f)))
 #define SPR_OPENBUS  0x00E0
-#define SPR_ROM_BITS 0x1900 /* 512 B: 4096-bit BlockIsROM bitmap */
-#define SPR_L0_CACHE 0x1B00 /* 1024 B: 64-entry direct-mapped L0 JitEntry cache */
-#define SPR_KEY_HI   0x1F00
-#define SPR_MAP_PTR  0x1F04
-#define SPR_WMAP_PTR 0x1F08
-#define SPR_HASH_PTR 0x1F0C
-#define SPR_JIT_SKIP 0x1F10
-#define SPR_WRAM     0x2000
+#define SPR_ROM_BITS  0x1900 /* 512 B: 4096-bit compilable ROM/Upper-WRAM block bitmap */
+#define SPR_L0_CACHE  0x1B00 /* 1024 B: 64-entry direct-mapped L0 JitEntry cache */
+#define SPR_KEY_HI    0x1F00
+#define SPR_MAP_PTR   0x1F04
+#define SPR_WMAP_PTR  0x1F08
+#define SPR_HASH_PTR  0x1F0C
+#define SPR_JIT_SKIP  0x1F10
+#define SPR_WRAM_CODE 0x1F40 /* 128 B: 1 KB WRAM code-page guard table ($7E:0000-$7F:FFFF) */
+#define SPR_WRAM      0x2000
 
 static_assert(MemoryFlag == 0x20 && IndexFlag == 0x10 && Decimal == 0x08 && Emulation == 0x100, "P flags");
 
@@ -199,6 +200,15 @@ static const JitEntry *jit_insert(uint32 tag, void *code, int32 max_cyc)
 	return &s[0];
 }
 
+static uint8 wram_page_hits[128];
+static uint8 wram_block_quarantined[32];
+
+static inline bool jit_block_compilable(uint32 b)
+{
+	const uint32 *rom_bits = (const uint32 *)(0x70000000u + SPR_ROM_BITS);
+	return ((rom_bits[(b >> 5) & 0x7Fu] >> (b & 31u)) & 1u) != 0;
+}
+
 static void jit_rebuild_rom_bitmap(void)
 {
 	uint32 *rom_bits = (uint32 *)(0x70000000u + SPR_ROM_BITS);
@@ -210,7 +220,51 @@ static void jit_rebuild_rom_bitmap(void)
 			if (Memory.BlockIsROM[b])
 				rom_bits[b >> 5] |= (1u << (b & 31));
 		}
+		/* Upper WRAM ($7E:2000-$7F:FFFF, blocks 0x7E2..0x7FF): safe to JIT
+		 * with zero overhead on Low-WRAM Scratchpad DP/stack stores because
+		 * every write to $7E:2000-$7F:FFFF goes through S9xSetByte/Word,
+		 * REGISTER_2180, or ps2_jit_mem_w8/w16 which check SPR_WRAM_CODE. */
+		for (uint32 k = 2; k < 32; k++)
+		{
+			uint32 b = 0x7E0u + k;
+			if (!wram_block_quarantined[k] && Memory.BlockIsRAM[b] &&
+			    Memory.Map[b] >= (uint8 *)CMemory::MAP_LAST)
+				rom_bits[b >> 5] |= (1u << (b & 31));
+		}
 	}
+}
+
+extern "C" void ps2_jit_wram_write_hit(uint32 page)
+{
+	page &= 0x7Fu;
+	uint8 *wcode = (uint8 *)(0x70000000u + SPR_WRAM_CODE);
+	if (!wcode[page])
+		return;
+	if (++wram_page_hits[page] >= 4)
+		wram_block_quarantined[page >> 2] = 1;
+	ps2_jit_reset();
+}
+
+extern "C" void ps2_jit_wram_write_hit_addr16(uint32 addr24)
+{
+	uint32 p0 = (addr24 >> 10) & 0x7Fu;
+	uint32 p1 = ((addr24 + 1u) >> 10) & 0x7Fu;
+	uint8 *wcode = (uint8 *)(0x70000000u + SPR_WRAM_CODE);
+	bool dirty = false;
+	if (wcode[p0])
+	{
+		if (++wram_page_hits[p0] >= 4)
+			wram_block_quarantined[p0 >> 2] = 1;
+		dirty = true;
+	}
+	if (p1 != p0 && wcode[p1])
+	{
+		if (++wram_page_hits[p1] >= 4)
+			wram_block_quarantined[p1 >> 2] = 1;
+		dirty = true;
+	}
+	if (dirty)
+		ps2_jit_reset();
 }
 
 void ps2_jit_init(void)
@@ -223,13 +277,14 @@ void ps2_jit_init(void)
 	{
 		jit_ready = false;
 		memset((void *)(0x70000000u + SPR_ROM_BITS), 0, 512);
+		memset((void *)(0x70000000u + SPR_WRAM_CODE), 0, 128);
 		return;
 	}
 	*(void **)(0x70000000u + SPR_MAP_PTR) = (void *)&Memory.Map[0];
 	*(void **)(0x70000000u + SPR_WMAP_PTR) = (void *)&Memory.WriteMap[0];
 	*(void **)(0x70000000u + SPR_HASH_PTR) = (void *)&jit_sets[0][0];
 	jit_ready = true;
-	ps2_jit_reset();
+	ps2_jit_full_reset();
 }
 
 void ps2_jit_reset(void)
@@ -237,6 +292,7 @@ void ps2_jit_reset(void)
 	jit_rebuild_rom_bitmap();
 	*(int32 *)(0x70000000u + SPR_JIT_SKIP) = -100000;
 	memset((void *)(0x70000000u + SPR_L0_CACHE), 0, JIT_L0_ENTRIES * sizeof(JitEntry));
+	memset((void *)(0x70000000u + SPR_WRAM_CODE), 0, 128);
 	if (!jit_ready)
 		return;
 	memset(jit_sets, 0, JIT_SETS * sizeof(*jit_sets));
@@ -247,6 +303,13 @@ void ps2_jit_reset(void)
 	ps2_jit_stat_resets++;
 	FlushCache(0);
 	FlushCache(2);
+}
+
+void ps2_jit_full_reset(void)
+{
+	memset(wram_page_hits, 0, sizeof(wram_page_hits));
+	memset(wram_block_quarantined, 0, sizeof(wram_block_quarantined));
+	ps2_jit_reset();
 }
 
 /* ---- MIPS III / R5900 emitter --------------------------------------- */
@@ -516,10 +579,10 @@ struct JitCtx
 	void emit_direct_link_with_key(uint16 target_pc, uint32 kh)
 	{
 		uint32 target_pbpc = shifted_pb | target_pc;
-		bool target_rom = Memory.BlockIsROM[(target_pbpc & 0xFFFFFFu) >> MEMMAP_SHIFT] != 0;
+		bool target_compilable = jit_block_compilable((target_pbpc & 0xFFFFFFu) >> MEMMAP_SHIFT);
 		bool target_fast = ((target_pbpc & 0x800000u) != 0) && ((target_pbpc & 0x408000u) != 0) &&
 				   (CPU.FastROMSpeed == ONE_CYCLE);
-		if (!target_rom || target_fast != fast_rom)
+		if (!target_compilable || target_fast != fast_rom)
 		{
 			e.j((const void *)ps2_jit_exit_pcw);
 			e.li16(R_A0, target_pc);
@@ -2668,8 +2731,35 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 	if (insns == 0 || c.e.overflow)
 	{
 		if (insns == 0)
+		{
+			uint32 entry_blk = ((c.shifted_pb | Registers.PCw) >> MEMMAP_SHIFT) & 0xFFFu;
+			if ((entry_blk & 0xFE0u) == 0x7E0u)
+			{
+				uint32 page = (((entry_blk & 0x1Fu) << 12) + (Registers.PCw & 0xFFFu)) >> 10;
+				((uint8 *)(0x70000000u + SPR_WRAM_CODE))[page & 0x7Fu] = 1;
+			}
 			return jit_insert(tag, JIT_REJECT, JIT_REJECT_CYC);
+		}
 		return NULL;
+	}
+
+	/* If this block resides in Upper WRAM ($7E:2000-$7F:FFFF), arm its 1 KB
+	 * page guard(s) in Scratchpad so any overwrite invalidates cleanly. */
+	{
+		uint32 start_pc = Registers.PCw;
+		uint32 entry_blk = ((c.shifted_pb | start_pc) >> MEMMAP_SHIFT) & 0xFFFu;
+		if ((entry_blk & 0xFE0u) == 0x7E0u)
+		{
+			uint32 base17 = (entry_blk & 0x1Fu) << 12;
+			uint32 blk_lo = start_pc & ~MEMMAP_MASK;
+			uint32 lo_pc = (start_pc - blk_lo > 16u) ? (start_pc - 16u) : blk_lo;
+			uint32 hi_pc = (c.pc > start_pc) ? c.pc : start_pc;
+			uint8 *wcode = (uint8 *)(0x70000000u + SPR_WRAM_CODE);
+			uint32 pg0 = (base17 + (lo_pc & 0xFFFu)) >> 10;
+			uint32 pg1 = (base17 + (hi_pc & 0xFFFu)) >> 10;
+			for (uint32 pg = pg0; pg <= pg1; pg++)
+				wcode[pg & 0x7Fu] = 1;
+		}
 	}
 
 	/* Finalize max_cyc across both fallthrough and any taken Bcc edges BEFORE
@@ -2809,6 +2899,7 @@ bool ps2_jit_exec(void)
 
 void ps2_jit_init(void) {}
 void ps2_jit_reset(void) {}
+void ps2_jit_full_reset(void) {}
 bool ps2_jit_exec(void) { return false; }
 
 #endif

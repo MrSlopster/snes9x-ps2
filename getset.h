@@ -326,6 +326,9 @@ inline void S9xSetByte (uint8 Byte, uint32 Address)
 	if (SetAddress >= (uint8 *) CMemory::MAP_LAST)
 	{
 		*(SetAddress + (Address & 0xffff)) = Byte;
+#ifdef _MIPS_ARCH_R5900
+		S9xJitCheckWRAMWrite(Address & 0xffffffu);
+#endif
 		addCyclesInMemoryAccess;
 		return;
 	}
@@ -466,6 +469,9 @@ inline void S9xSetWord (uint16 Word, uint32 Address, enum s9xwrap_t w = WRAP_NON
 	if (SetAddress >= (uint8 *) CMemory::MAP_LAST)
 	{
 		WRITE_WORD(SetAddress + (Address & 0xffff), Word);
+#ifdef _MIPS_ARCH_R5900
+		S9xJitCheckWRAMWrite16(Address & 0xffffffu);
+#endif
 		addCyclesInMemoryAccess_x2;
 		return;
 	}

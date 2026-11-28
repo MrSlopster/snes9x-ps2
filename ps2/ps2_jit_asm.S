@@ -30,6 +30,7 @@
 #define SPR_WMAP_OFF    0x1F08
 #define SPR_HASH_OFF    0x1F0C
 #define SPR_SKIP_OFF    0x1F10
+#define SPR_WCODE_OFF   0x1F40
 #define SPR_WRAM_OFF    0x2000
 
 	.set noreorder
@@ -465,9 +466,29 @@ ps2_jit_mem_w8:
 	andi	$9, $a0, 0xFFFF
 	addu	$8, $8, $9
 	sb	$a1, 0($8)
+	srl	$8, $a0, 17
+	andi	$8, $8, 0x7F
+	addiu	$8, $8, -0x3F
+	bnez	$8, .Lw8_other
+	srl	$9, $a0, 10
+	andi	$9, $9, 0x7F
+	addu	$9, $s6, $9
+	lbu	$8, SPR_WCODE_OFF($9)
+	bnez	$8, .Lw8_smc
+	addiu	$s0, $s0, 8		/* $7E/$7F is always SLOW_ONE_CYCLE */
+	jr	$ra
+	nop
+.Lw8_other:
 	MEM_SPEED $a0, $10, $11
 	jr	$ra
 	addu	$s0, $s0, $10
+.Lw8_smc:
+	sh	$a2, 0x0010($s6)
+	srl	$a0, $a0, 10
+	jal	ps2_jit_wram_write_hit
+	andi	$a0, $a0, 0x7F
+	j	ps2_jit_exit
+	nop
 
 .Lw8_slow:
 	addiu	$sp, $sp, -32
@@ -530,10 +551,35 @@ ps2_jit_mem_w16:
 	sb	$a1, 0($8)
 	srl	$9, $a1, 8
 	sb	$9, 1($8)
+	srl	$8, $a0, 17
+	andi	$8, $8, 0x7F
+	addiu	$8, $8, -0x3F
+	bnez	$8, .Lw16_other
+	srl	$9, $a0, 10
+	andi	$9, $9, 0x7F
+	addu	$9, $s6, $9
+	lbu	$8, SPR_WCODE_OFF($9)
+	addiu	$10, $a0, 1
+	srl	$10, $10, 10
+	andi	$10, $10, 0x7F
+	addu	$10, $s6, $10
+	lbu	$11, SPR_WCODE_OFF($10)
+	or	$8, $8, $11
+	bnez	$8, .Lw16_smc
+	addiu	$s0, $s0, 16		/* $7E/$7F is always SLOW_ONE_CYCLE * 2 */
+	jr	$ra
+	nop
+.Lw16_other:
 	MEM_SPEED $a0, $10, $11
 	sll	$10, $10, 1
 	jr	$ra
 	addu	$s0, $s0, $10
+.Lw16_smc:
+	sh	$a2, 0x0010($s6)
+	jal	ps2_jit_wram_write_hit_addr16
+	nop
+	j	ps2_jit_exit
+	nop
 
 .Lw16_slow:
 	addiu	$sp, $sp, -32

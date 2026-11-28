@@ -49,6 +49,126 @@ static inline bool8 addCyclesInDMA (uint8 dma_channel)
 	return (TRUE);
 }
 
+#ifdef _EE
+/* Maximum number of DMA bytes that can execute from the current cycle position
+ * without reaching CPU.NextEvent (or wrapping 16-bit source offset p). Because
+ * addCyclesInDMA adds SLOW_ONE_CYCLE (8) per byte and only runs H-events when
+ * CPU.Cycles >= CPU.NextEvent, all returned bytes are guaranteed H-event-free
+ * and HDMARanInDMA-free. */
+static inline int32 s9x_dma_safe_bytes (int32 count, uint16 p, int32 inc)
+{
+	if (CPU.Cycles >= CPU.NextEvent || CPU.HDMARanInDMA)
+		return (0);
+	int32 safe = (CPU.NextEvent - 1 - CPU.Cycles) >> 3;
+	if (safe > count)
+		safe = count;
+	if (inc > 0)
+	{
+		int32 room = 0x10000 - (int32) p;
+		if (safe > room)
+			safe = room;
+	}
+	else if (inc < 0)
+	{
+		int32 room = (int32) p + 1;
+		if (safe > room)
+			safe = room;
+	}
+	return (safe);
+}
+
+/* Bulk transfer `words` 16-bit linear VRAM words (Mode 1 $2118/$2119, VMA.High
+ * && VMA.Increment == 1, no VMA wrap) and range-invalidate TileCached + GS
+ * atlases once for the entire span instead of 30 stores per word. */
+static inline void s9x_dma_vram_words (const uint8 *src, int32 inc, int32 words)
+{
+	uint32 vma = PPU.VMA.Address & 0x7fffu;
+	uint32 addr_first = vma << 1;
+	uint32 nbytes = (uint32) words << 1;
+	uint32 addr_last = addr_first + nbytes - 1u;
+	uint8 *dst = &Memory.VRAM[addr_first];
+
+	if (inc == 1)
+	{
+		memcpy(dst, src, nbytes);
+		OpenBus = src[nbytes - 1u];
+	}
+	else if (inc == 0)
+	{
+		uint8 v = src[0];
+		memset(dst, v, nbytes);
+		OpenBus = v;
+	}
+	else
+	{
+		for (int32 w = 0; w < words; w++)
+		{
+			dst[w * 2] = src[-w * 2];
+			dst[w * 2 + 1] = src[-w * 2 - 1];
+		}
+		OpenBus = src[-words * 2 + 1];
+	}
+
+	uint32 t2a = addr_first >> 4, t2b = addr_last >> 4;
+	uint32 t4a = addr_first >> 5, t4b = addr_last >> 5;
+	uint32 t8a = addr_first >> 6, t8b = addr_last >> 6;
+
+	memset(&IPPU.TileCached[TILE_2BIT][t2a], 0, t2b - t2a + 1u);
+	if (t2a > 0)
+	{
+		memset(&IPPU.TileCached[TILE_2BIT_EVEN][t2a - 1u], 0, t2b - t2a + 2u);
+		memset(&IPPU.TileCached[TILE_2BIT_ODD][t2a - 1u], 0, t2b - t2a + 2u);
+	}
+	else
+	{
+		memset(&IPPU.TileCached[TILE_2BIT_EVEN][0], 0, t2b + 1u);
+		memset(&IPPU.TileCached[TILE_2BIT_ODD][0], 0, t2b + 1u);
+		IPPU.TileCached[TILE_2BIT_EVEN][MAX_2BIT_TILES - 1] = 0;
+		IPPU.TileCached[TILE_2BIT_ODD][MAX_2BIT_TILES - 1] = 0;
+	}
+
+	memset(&IPPU.TileCached[TILE_4BIT][t4a], 0, t4b - t4a + 1u);
+	if (t4a > 0)
+	{
+		memset(&IPPU.TileCached[TILE_4BIT_EVEN][t4a - 1u], 0, t4b - t4a + 2u);
+		memset(&IPPU.TileCached[TILE_4BIT_ODD][t4a - 1u], 0, t4b - t4a + 2u);
+	}
+	else
+	{
+		memset(&IPPU.TileCached[TILE_4BIT_EVEN][0], 0, t4b + 1u);
+		memset(&IPPU.TileCached[TILE_4BIT_ODD][0], 0, t4b + 1u);
+		IPPU.TileCached[TILE_4BIT_EVEN][MAX_4BIT_TILES - 1] = 0;
+		IPPU.TileCached[TILE_4BIT_ODD][MAX_4BIT_TILES - 1] = 0;
+	}
+
+	memset(&IPPU.TileCached[TILE_8BIT][t8a], 0, t8b - t8a + 1u);
+
+	memset(&S9xGSTileValid2[t2a], 0, t2b - t2a + 1u);
+	memset(&S9xGSTileValid4[t4a], 0, t4b - t4a + 1u);
+	memset(&S9xGSTileValid8[t8a], 0, t8b - t8a + 1u);
+
+	if (addr_first < 0x8000u)
+	{
+		uint32 w0 = addr_first >> 1;
+		uint32 w1 = (addr_last < 0x8000u ? addr_last : 0x7fffu) >> 1;
+		memset(&S9xGSMode7Char[w0 >> 6], 1, (w1 >> 6) - (w0 >> 6) + 1u);
+		for (uint32 w = w0; w <= w1; w++)
+		{
+			if (!S9xGSMode7Cell[w])
+			{
+				S9xGSMode7Cell[w] = 1;
+				if (S9xGSMode7Count < S9X_GS_MODE7_LIST)
+					S9xGSMode7List[S9xGSMode7Count] = (uint16) w;
+				S9xGSMode7Count++;
+			}
+		}
+		S9xGSMode7AnyDirty = 1;
+	}
+
+	PPU.VMA.Address += (uint16) words;
+}
+#endif
+
 bool8 S9xDoDMA (uint8 Channel)
 {
 	CPU.InDMA = TRUE;
@@ -560,24 +680,68 @@ bool8 S9xDoDMA (uint8 Channel)
 					switch (d->BAddress)
 					{
 						case 0x04: // OAMDATA
+#ifdef _EE
+							while (count > 0)
+							{
+								int32 safe = s9x_dma_safe_bytes(count, p, inc);
+								if (safe > 0)
+								{
+									for (int32 i = 0; i < safe; i++, p += inc)
+										REGISTER_2104(base[p]);
+									d->TransferBytes -= (uint16) safe;
+									d->AAddress += (uint16) (inc * safe);
+									ADD_CYCLES(safe * SLOW_ONE_CYCLE);
+									count -= safe;
+									if (count <= 0)
+										break;
+								}
+								Work = *(base + p);
+								REGISTER_2104(Work);
+								UPDATE_COUNTERS;
+								count--;
+							}
+#else
 							do
 							{
 								Work = *(base + p);
 								REGISTER_2104(Work);
 								UPDATE_COUNTERS;
 							} while (--count > 0);
+#endif
 
 							break;
 
 						case 0x18: // VMDATAL
 							if (!PPU.VMA.FullGraphicCount)
 							{
+#ifdef _EE
+								while (count > 0)
+								{
+									int32 safe = s9x_dma_safe_bytes(count, p, inc);
+									if (safe > 0)
+									{
+										for (int32 i = 0; i < safe; i++, p += inc)
+											REGISTER_2118_linear(base[p]);
+										d->TransferBytes -= (uint16) safe;
+										d->AAddress += (uint16) (inc * safe);
+										ADD_CYCLES(safe * SLOW_ONE_CYCLE);
+										count -= safe;
+										if (count <= 0)
+											break;
+									}
+									Work = *(base + p);
+									REGISTER_2118_linear(Work);
+									UPDATE_COUNTERS;
+									count--;
+								}
+#else
 								do
 								{
 									Work = *(base + p);
 									REGISTER_2118_linear(Work);
 									UPDATE_COUNTERS;
 								} while (--count > 0);
+#endif
 							}
 							else
 							{
@@ -594,12 +758,34 @@ bool8 S9xDoDMA (uint8 Channel)
 						case 0x19: // VMDATAH
 							if (!PPU.VMA.FullGraphicCount)
 							{
+#ifdef _EE
+								while (count > 0)
+								{
+									int32 safe = s9x_dma_safe_bytes(count, p, inc);
+									if (safe > 0)
+									{
+										for (int32 i = 0; i < safe; i++, p += inc)
+											REGISTER_2119_linear(base[p]);
+										d->TransferBytes -= (uint16) safe;
+										d->AAddress += (uint16) (inc * safe);
+										ADD_CYCLES(safe * SLOW_ONE_CYCLE);
+										count -= safe;
+										if (count <= 0)
+											break;
+									}
+									Work = *(base + p);
+									REGISTER_2119_linear(Work);
+									UPDATE_COUNTERS;
+									count--;
+								}
+#else
 								do
 								{
 									Work = *(base + p);
 									REGISTER_2119_linear(Work);
 									UPDATE_COUNTERS;
 								} while (--count > 0);
+#endif
 							}
 							else
 							{
@@ -614,24 +800,91 @@ bool8 S9xDoDMA (uint8 Channel)
 							break;
 
 						case 0x22: // CGDATA
+#ifdef _EE
+							while (count > 0)
+							{
+								int32 safe = s9x_dma_safe_bytes(count, p, inc);
+								if (safe > 0)
+								{
+									for (int32 i = 0; i < safe; i++, p += inc)
+										REGISTER_2122(base[p]);
+									d->TransferBytes -= (uint16) safe;
+									d->AAddress += (uint16) (inc * safe);
+									ADD_CYCLES(safe * SLOW_ONE_CYCLE);
+									count -= safe;
+									if (count <= 0)
+										break;
+								}
+								Work = *(base + p);
+								REGISTER_2122(Work);
+								UPDATE_COUNTERS;
+								count--;
+							}
+#else
 							do
 							{
 								Work = *(base + p);
 								REGISTER_2122(Work);
 								UPDATE_COUNTERS;
 							} while (--count > 0);
+#endif
 
 							break;
 
 						case 0x80: // WMDATA
 							if (!CPU.InWRAMDMAorHDMA)
 							{
+#ifdef _EE
+								while (count > 0)
+								{
+									int32 safe = s9x_dma_safe_bytes(count, p, inc);
+									if (safe > 0)
+									{
+										if (PPU.WRAM >= 0x2000u && PPU.WRAM + (uint32) safe <= 0x20000u)
+										{
+											uint32 wstart = PPU.WRAM;
+											if (inc == 1)
+												memcpy(Memory.RAM + wstart, base + p, (size_t) safe);
+											else if (inc == 0)
+												memset(Memory.RAM + wstart, base[p], (size_t) safe);
+											else
+												for (int32 i = 0; i < safe; i++)
+													Memory.RAM[wstart + (uint32) i] = base[p - i];
+											p += (uint16) (inc * safe);
+											PPU.WRAM = (wstart + (uint32) safe) & 0x1ffffu;
+#ifdef _MIPS_ARCH_R5900
+											uint32 pg0 = (wstart >> 10) & 0x7fu;
+											uint32 pg1 = ((wstart + (uint32) safe - 1u) >> 10) & 0x7fu;
+											for (uint32 pg = pg0; pg <= pg1; pg++)
+												if (__builtin_expect(((const uint8 *)0x70001F40u)[pg] != 0, 0))
+													ps2_jit_wram_write_hit(pg);
+#endif
+										}
+										else
+										{
+											for (int32 i = 0; i < safe; i++, p += inc)
+												REGISTER_2180(base[p]);
+										}
+										d->TransferBytes -= (uint16) safe;
+										d->AAddress += (uint16) (inc * safe);
+										ADD_CYCLES(safe * SLOW_ONE_CYCLE);
+										count -= safe;
+										if (count <= 0)
+											break;
+									}
+									Work = *(base + p);
+									REGISTER_2180(Work);
+									UPDATE_COUNTERS;
+									count--;
+								}
+#else
 								do
 								{
 									Work = *(base + p);
 									REGISTER_2180(Work);
 									UPDATE_COUNTERS;
 								} while (--count > 0);
+#endif
 							}
 							else
 							{
@@ -662,6 +915,58 @@ bool8 S9xDoDMA (uint8 Channel)
 						// VMDATAL
 						if (!PPU.VMA.FullGraphicCount)
 						{
+#ifdef _EE
+							if (b == 1 && count > 0)
+							{
+								OpenBus = *(base + p);
+								REGISTER_2119_linear(OpenBus);
+								UPDATE_COUNTERS;
+								count--;
+								b = 0;
+							}
+							while (count > 1)
+							{
+								if (PPU.VMA.High && PPU.VMA.Increment == 1 &&
+								    !(Settings.BlockInvalidVRAMAccess && !PPU.ForcedBlanking &&
+								      CPU.V_Counter < PPU.ScreenHeight + FIRST_VISIBLE_LINE))
+								{
+									int32 safe = s9x_dma_safe_bytes(count, p, inc);
+									int32 words = safe >> 1;
+									int32 vroom = 0x8000 - (int32) (PPU.VMA.Address & 0x7fffu);
+									if (words > vroom)
+										words = vroom;
+									if (words > 0)
+									{
+										int32 nb = words << 1;
+										s9x_dma_vram_words(base + p, inc, words);
+										d->TransferBytes -= (uint16) nb;
+										d->AAddress += (uint16) (inc * nb);
+										p += (uint16) (inc * nb);
+										ADD_CYCLES(nb * SLOW_ONE_CYCLE);
+										count -= nb;
+										if (count <= 1)
+											break;
+									}
+								}
+								Work = *(base + p);
+								REGISTER_2118_linear(Work);
+								UPDATE_COUNTERS;
+								count--;
+								OpenBus = *(base + p);
+								REGISTER_2119_linear(OpenBus);
+								UPDATE_COUNTERS;
+								count--;
+							}
+							if (count == 1)
+							{
+								Work = *(base + p);
+								REGISTER_2118_linear(Work);
+								UPDATE_COUNTERS;
+								b = 1;
+							}
+							else if (b == 0)
+								b = 0;
+#else
 							switch (b)
 							{
 								default:
@@ -689,6 +994,7 @@ bool8 S9xDoDMA (uint8 Channel)
 							}
 							else
 								b = 0;
+#endif
 						}
 						else
 						{

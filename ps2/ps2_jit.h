@@ -19,6 +19,7 @@ extern uint32_t ps2_jit_stat_resets;
 
 void ps2_jit_init(void);
 void ps2_jit_reset(void);
+void ps2_jit_full_reset(void);
 
 /* Attempt to execute from current Registers.PBPC using compiled R5900 code.
  * Returns true if at least one block ran (and Registers/CPU/PCBase are synced
