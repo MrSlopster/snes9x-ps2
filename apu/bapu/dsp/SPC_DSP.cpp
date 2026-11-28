@@ -6,6 +6,9 @@
 
 #include "blargg_endian.h"
 #include <string.h>
+#ifdef _MIPS_ARCH_R5900
+#include "../../../ps2/ps2_smp_jit.h"
+#endif
 
 /* Copyright (C) 2007 Shay Green. This module is free software; you
 can redistribute it and/or modify it under the terms of the GNU Lesser
@@ -1157,7 +1160,13 @@ ECHO_CLOCK( 28 )
 inline void SPC_DSP::echo_write( int ch )
 {
 	if ( !(m.t_echo_enabled & 0x20) )
+	{
 		SET_LE16A( ECHO_PTR( ch ), m.t_echo_out [ch] );
+#ifdef _MIPS_ARCH_R5900
+		if ( !Settings.SeparateEchoBuffer )
+			S9xSmpJitCheckWrite( (uint16_t) (m.t_echo_ptr + ch * 2) );
+#endif
+	}
 
 	m.t_echo_out [ch] = 0;
 }

@@ -45,6 +45,9 @@ void SMP::op_write(uint16 addr, uint8 data) {
   tick();
   if((addr & 0xfff0) == 0x00f0) mmio_write(addr, data);
   apuram[addr] = data;  //all writes go to RAM, even MMIO writes
+#ifdef _MIPS_ARCH_R5900
+  S9xSmpJitCheckWrite(addr);
+#endif
 }
 
 uint8 SMP::op_readstack()
@@ -116,6 +119,11 @@ uint8 SMP::ee_read_slow(uint16 addr) {
 
 void SMP::ee_enter() {
   if(clock >= 0) return;
+#ifdef _MIPS_ARCH_R5900
+  if(opcode_cycle == 0 && ps2_smp_jit_exec()) {
+    if(clock >= 0) return;
+  }
+#endif
 
   uint8 *const ram = apuram;
   unsigned cyc = 0;  /* cycles run, not yet given to tick() */
@@ -139,6 +147,9 @@ void SMP::ee_enter() {
       mmio_write(addr, data);
     }
     ram[addr] = data;  //all writes go to RAM, even MMIO writes
+#ifdef _MIPS_ARCH_R5900
+    S9xSmpJitCheckWrite(addr);
+#endif
   };
   auto rdstack = [&]() __attribute__((always_inline)) -> uint8 {
     cyc++;
@@ -174,6 +185,14 @@ void SMP::ee_enter() {
       #include "core/oppseudo_read.cpp"
       #include "core/oppseudo_rmw.cpp"
     }
+#ifdef _MIPS_ARCH_R5900
+    if(opcode_cycle == 0 && (int)(clock + cyc) < -16) {
+      tick(cyc);
+      cyc = 0;
+      if(ps2_smp_jit_exec() && clock >= 0)
+        break;
+    }
+#endif
   } while((int)(clock + cyc) < 0);
 
   tick(cyc);

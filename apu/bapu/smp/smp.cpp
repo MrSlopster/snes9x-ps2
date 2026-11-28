@@ -5,6 +5,9 @@ char tmp[1024];
 #endif
 
 #include "../snes/snes.hpp"
+#ifdef _MIPS_ARCH_R5900
+#include "../../../ps2/ps2_smp_jit.h"
+#endif
 
 #define SMP_CPP
 namespace SNES {
@@ -91,6 +94,9 @@ void SMP::reset() {
 #ifdef _EE
   timer_pending = 0;
   ee_idle_last.valid = false;
+#ifdef _MIPS_ARCH_R5900
+  ps2_smp_jit_full_reset();
+#endif
 #endif
 }
 

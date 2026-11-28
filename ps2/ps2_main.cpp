@@ -15,6 +15,7 @@
 #include "ps2_video.h"
 #include "ps2_spad.h"
 #include "ps2_jit.h"
+#include "ps2_smp_jit.h"
 #include "s9x_sound_driver_audsrv.h"
 #include <errno.h>
 #include <sys/stat.h>
@@ -468,6 +469,7 @@ int main(int argc, char **argv)
 	memset((void *)SPAD_BASE, 0, SPAD_USED);
 	ps2_spad_init();
 	ps2_jit_init();
+	ps2_smp_jit_init();
 
 	printf("\nSnes9x " VERSION " for PS2 (argv[0]=%s)\n", argc > 0 ? argv[0] : "?");
 

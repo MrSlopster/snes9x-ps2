@@ -7,7 +7,7 @@
  *   0x1900  JIT 4096-bit ROM/WRAM block bitmap (512 B, ps2_jit.cpp)
  *   0x1B00  JIT 64-entry L0 block cache + runtime state (1044 B)
  *   0x1F40  JIT 128-entry WRAM 1 KB code-page guard table (128 B)
- *   0x1FC0  free (64 B)
+ *   0x1FC0  SPC700 JIT 256-bit code-page bitmap + scratch state (64 B, ps2_smp_jit.cpp)
  *   0x2000  SNES Low WRAM ($0000-$1FFF, 8 KB; memmap.h S9xLowWRAM) */
 
 #define EE_SPAD_TABLES_ORIGINALS

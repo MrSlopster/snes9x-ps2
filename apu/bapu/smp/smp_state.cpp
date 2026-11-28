@@ -1,5 +1,8 @@
 #include "../snes/snes.hpp"
 #include <stdio.h>
+#ifdef _MIPS_ARCH_R5900
+#include "../../../ps2/ps2_smp_jit.h"
+#endif
 
 typedef struct spc_file {
   uint8 header[33];
@@ -139,6 +142,9 @@ void SMP::load_state(uint8 **block) {
 #ifdef _EE
   timer_pending = 0;
   ee_idle_last.valid = false;
+#ifdef _MIPS_ARCH_R5900
+  ps2_smp_jit_full_reset();
+#endif
 #endif
   uint8 *ptr = *block;
   memcpy(apuram, ptr, 64 * 1024);
