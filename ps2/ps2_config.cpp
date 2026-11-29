@@ -17,6 +17,8 @@
 #include "ps2_smp_jit.h"
 
 Ps2Config ps2_cfg;
+int ps2_bench_frames = 0;
+bool ps2_bench_mode = false;
 
 static std::string config_path(void)
 {
@@ -43,6 +45,56 @@ void ps2_config_defaults(void)
 	ps2_cfg.dump_frames = false;
 	ps2_cfg.netlog_host.clear();
 	ps2_cfg.last_dir.clear();
+	ps2_bench_frames = 0;
+	ps2_bench_mode = false;
+}
+
+bool ps2_config_set_kv(const char *key, const char *val)
+{
+	int n = atoi(val);
+	if (!strcmp(key, "video_mode"))
+		ps2_cfg.video_mode = clamp(n, 0, PS2_VIDEO_MODE_COUNT - 1);
+	else if (!strcmp(key, "filter"))
+		ps2_cfg.filter = clamp(n, 0, PS2_FILTER_COUNT - 1);
+	else if (!strcmp(key, "frameskip"))
+		ps2_cfg.frameskip = clamp(n, PS2_FRAMESKIP_AUTO, 4);
+	else if (!strcmp(key, "show_fps")) /* 0 off, 1 FPS, 2 profiler, 3 +PMC */
+		ps2_cfg.overlay = clamp(n, 0, PS2_OVERLAY_COUNT - 1);
+	else if (!strcmp(key, "sound"))
+		ps2_cfg.sound = (n >= 0 && n < PS2_SOUND_COUNT) ? n : PS2_SOUND_ACCURATE;
+	else if (!strcmp(key, "renderer"))
+		ps2_cfg.renderer = (n >= 0 && n < PS2_RENDERER_COUNT) ? n : PS2_RENDERER_SOFTWARE;
+	else if (!strcmp(key, "gs_compare"))
+		ps2_cfg.gs_compare = n != 0;
+	else if (!strcmp(key, "gs_defer"))
+		ps2_gs_defer = n != 0;
+	else if (!strcmp(key, "gs_crc"))
+		ps2_gs_crc = n != 0;
+	else if (!strcmp(key, "gs_dump"))
+		ps2_gs_dump = n;
+	else if (!strcmp(key, "psamp_all"))
+		ps2_prof_sample_all = n != 0;
+	else if (!strcmp(key, "dump_frames"))
+		ps2_cfg.dump_frames = n != 0;
+	else if (!strcmp(key, "idle_skip"))
+		ps2_cfg.idle_skip = n != 0;
+	else if (!strcmp(key, "jit"))
+		ps2_jit_enabled = n != 0;
+	else if (!strcmp(key, "smp_jit"))
+		ps2_smp_jit_enabled = n != 0;
+	else if (!strcmp(key, "bench_frames"))
+		ps2_bench_frames = n > 0 ? n : 0;
+	else if (!strcmp(key, "bench"))
+		ps2_bench_mode = n != 0;
+	else if (!strcmp(key, "netlog"))
+		ps2_cfg.netlog = n != 0;
+	else if (!strcmp(key, "netlog_host"))
+		ps2_cfg.netlog_host = val;
+	else if (!strcmp(key, "last_dir"))
+		ps2_cfg.last_dir = val;
+	else
+		return false;
+	return true;
 }
 
 void ps2_config_load(void)
@@ -61,45 +113,7 @@ void ps2_config_load(void)
 		if (!eq || line[0] == '#')
 			continue;
 		*eq = 0;
-		const char *key = line, *val = eq + 1;
-		int n = atoi(val);
-
-		if (!strcmp(key, "video_mode"))
-			ps2_cfg.video_mode = clamp(n, 0, PS2_VIDEO_MODE_COUNT - 1);
-		else if (!strcmp(key, "filter"))
-			ps2_cfg.filter = clamp(n, 0, PS2_FILTER_COUNT - 1);
-		else if (!strcmp(key, "frameskip"))
-			ps2_cfg.frameskip = clamp(n, PS2_FRAMESKIP_AUTO, 4);
-		else if (!strcmp(key, "show_fps")) /* 0 off, 1 FPS, 2 profiler, 3 +PMC */
-			ps2_cfg.overlay = clamp(n, 0, PS2_OVERLAY_COUNT - 1);
-		else if (!strcmp(key, "sound"))
-			ps2_cfg.sound = (n >= 0 && n < PS2_SOUND_COUNT) ? n : PS2_SOUND_ACCURATE;
-		else if (!strcmp(key, "renderer"))
-			ps2_cfg.renderer = (n >= 0 && n < PS2_RENDERER_COUNT) ? n : PS2_RENDERER_SOFTWARE;
-		else if (!strcmp(key, "gs_compare"))
-			ps2_cfg.gs_compare = n != 0;
-		else if (!strcmp(key, "gs_defer"))
-			ps2_gs_defer = n != 0;
-		else if (!strcmp(key, "gs_crc"))
-			ps2_gs_crc = n != 0;
-		else if (!strcmp(key, "gs_dump"))
-			ps2_gs_dump = n;
-		else if (!strcmp(key, "psamp_all"))
-			ps2_prof_sample_all = n != 0;
-		else if (!strcmp(key, "dump_frames"))
-			ps2_cfg.dump_frames = n != 0;
-		else if (!strcmp(key, "idle_skip"))
-			ps2_cfg.idle_skip = n != 0;
-		else if (!strcmp(key, "jit"))
-			ps2_jit_enabled = n != 0;
-		else if (!strcmp(key, "smp_jit"))
-			ps2_smp_jit_enabled = n != 0;
-		else if (!strcmp(key, "netlog"))
-			ps2_cfg.netlog = n != 0;
-		else if (!strcmp(key, "netlog_host"))
-			ps2_cfg.netlog_host = val;
-		else if (!strcmp(key, "last_dir"))
-			ps2_cfg.last_dir = val;
+		ps2_config_set_kv(line, eq + 1);
 	}
 	fclose(f);
 	printf("config: loaded %s\n", config_path().c_str());
@@ -134,8 +148,8 @@ bool ps2_config_save(void)
 		fprintf(f, "psamp_all=1\n");
 	if (!ps2_jit_enabled)
 		fprintf(f, "jit=0\n");
-	if (!ps2_smp_jit_enabled)
-		fprintf(f, "smp_jit=0\n");
+	if (ps2_smp_jit_enabled)
+		fprintf(f, "smp_jit=1\n");
 	fclose(f);
 	return true;
 }

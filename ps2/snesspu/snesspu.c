@@ -14,6 +14,7 @@
 #include <sifrpc.h>
 #include <sysclib.h>
 #include <thbase.h>
+#include <thsemap.h>
 #include <libsd.h>
 
 #include "snesspu.h"
@@ -25,13 +26,17 @@ IRX_ID("snesspu", 1, 1);
 #define QUEUE_SIZE 4096 /* events, power of two */
 
 static int rpc_buffer[(SNESSPU_UPLOAD_MAX + 64) / 4] __attribute__((aligned(64)));
+static int brr_rpc_buffer[(sizeof(snesspu_upload_brr) + SNESSPU_BRR_MAX_BLOCKS * 9 + 128) / 4]
+	__attribute__((aligned(64)));
 static unsigned int rpc_result[4];
+static unsigned int brr_rpc_result[4];
 static snesspu_status st;
 static u8 last_upload_head[64] __attribute__((aligned(64)));
 static u8 readback_buf[64] __attribute__((aligned(64)));
 static unsigned int last_upload_addr;
-static SifRpcDataQueue_t rpc_queue;
-static SifRpcServerData_t rpc_server;
+static int dma_sema = -1;
+static SifRpcDataQueue_t rpc_queue, brr_rpc_queue;
+static SifRpcServerData_t rpc_server, brr_rpc_server;
 
 /* Event ring: written by the RPC thread, read by the ticker. */
 static snesspu_event queue[QUEUE_SIZE];
@@ -317,15 +322,20 @@ static void take_events(const snesspu_batch *b, const snesspu_event *ev)
 
 static int upload(const snesspu_upload *u, u8 *data)
 {
+	int rc;
 	if (u->size == 0 || u->size > SNESSPU_UPLOAD_MAX || (u->size & 63) || (u->addr & 63) ||
 	    u->addr < SNESSPU_RAM_BASE || u->addr + u->size > SNESSPU_RAM_END)
 		return -1;
-	if (sceSdVoiceTrans(0, SD_TRANS_WRITE | SD_TRANS_MODE_DMA, data, (u32 *)u->addr, u->size) < 0)
-		return -2;
-	sceSdVoiceTransStatus(0, 1);
-	memcpy(last_upload_head, data, 64);
-	last_upload_addr = u->addr;
-	return 0;
+	WaitSema(dma_sema);
+	rc = sceSdVoiceTrans(0, SD_TRANS_WRITE | SD_TRANS_MODE_DMA, data, (u32 *)u->addr, u->size);
+	if (rc >= 0)
+	{
+		sceSdVoiceTransStatus(0, 1);
+		memcpy(last_upload_head, data, 64);
+		last_upload_addr = u->addr;
+	}
+	SignalSema(dma_sema);
+	return rc < 0 ? -2 : 0;
 }
 
 /* ---- IOP R3000A BRR -> SPU2 ADPCM Hardware Offload ------------------ */
@@ -641,6 +651,7 @@ static void fill_status(void)
 
 	if (last_upload_addr)
 	{
+		WaitSema(dma_sema);
 		memset(readback_buf, 0xEE, 64);
 		if (sceSdVoiceTrans(0, SD_TRANS_READ | SD_TRANS_MODE_DMA, readback_buf, (u32 *)last_upload_addr, 64) < 0)
 			st.readback = 3;
@@ -649,7 +660,27 @@ static void fill_status(void)
 			sceSdVoiceTransStatus(0, 1);
 			st.readback = memcmp(readback_buf, last_upload_head, 64) ? 2 : 1;
 		}
+		SignalSema(dma_sema);
 	}
+}
+
+static void *brr_rpc_command(int fno, void *buffer, int length)
+{
+	(void)length;
+	brr_rpc_result[0] = 0;
+	if (fno == SNESSPU_CMD_UPLOAD_BRR)
+	{
+		int res = upload_brr((const snesspu_upload_brr *)buffer, (const u8 *)buffer + sizeof(snesspu_upload_brr));
+		if (res)
+		{
+			st.uploads_failed++;
+			st.last_upload_error = res;
+		}
+		else
+			st.uploads_ok++;
+		brr_rpc_result[0] = (unsigned int)res;
+	}
+	return brr_rpc_result;
 }
 
 static void *rpc_command(int fno, void *buffer, int length)
@@ -662,6 +693,8 @@ static void *rpc_command(int fno, void *buffer, int length)
 		stop_request = 1;
 		while (stop_request)
 			DelayThread(TICK_USEC);
+		memset(&st, 0, sizeof(st));
+		last_upload_addr = 0;
 		setup_voices();
 		rpc_result[0] = SNESSPU_VERSION;
 		break;
@@ -715,6 +748,15 @@ static void rpc_thread(void *arg)
 	sceSifRpcLoop(&rpc_queue);
 }
 
+static void brr_rpc_thread(void *arg)
+{
+	(void)arg;
+	sceSifInitRpc(0);
+	sceSifSetRpcQueue(&brr_rpc_queue, GetThreadId());
+	sceSifRegisterRpc(&brr_rpc_server, SNESSPU_RPC_BRR_ID, brr_rpc_command, brr_rpc_buffer, NULL, NULL, &brr_rpc_queue);
+	sceSifRpcLoop(&brr_rpc_queue);
+}
+
 static int start_thread(void (*entry)(void *), int priority)
 {
 	iop_thread_t t;
@@ -733,9 +775,17 @@ static int start_thread(void (*entry)(void *), int priority)
 
 int _start(int argc, char *argv[])
 {
+	iop_sema_t sem;
 	(void)argc;
 	(void)argv;
-	if (start_thread(ticker, 30) < 0 || start_thread(rpc_thread, 40) < 0)
+	sem.attr = 0;
+	sem.option = 0;
+	sem.initial = 1;
+	sem.max = 1;
+	dma_sema = CreateSema(&sem);
+	if (dma_sema < 0)
+		return MODULE_NO_RESIDENT_END;
+	if (start_thread(ticker, 30) < 0 || start_thread(rpc_thread, 40) < 0 || start_thread(brr_rpc_thread, 48) < 0)
 		return MODULE_NO_RESIDENT_END;
 	return MODULE_RESIDENT_END;
 }

@@ -14,7 +14,11 @@ extern "C" {
 #include "apu/bapu/snes/snes.hpp"
 #include "ps2_smp_jit.h"
 
-int ps2_smp_jit_enabled = 1;
+/* Disabled by default (opt-in via smp_jit=1 in ps2.cfg): on the R5900's
+ * 16 KB I-cache, SMP::ee_enter() at -Os (~12 KB active code) stays cache-warm
+ * across 32-scanline batches, whereas 700+ compiled SPC700 blocks (~187 KB)
+ * execute ~1x per batch and add I$/D$ capacity misses on real hardware. */
+int ps2_smp_jit_enabled = 0;
 uint32_t ps2_smp_jit_stat_blocks = 0;
 uint32_t ps2_smp_jit_stat_bytes = 0;
 uint32_t ps2_smp_jit_stat_resets = 0;
@@ -197,21 +201,30 @@ extern "C" void ps2_smp_jit_write_hit(uint32_t page)
 	ps2_smp_jit_reset();
 }
 
-void ps2_smp_jit_init(void)
+static bool smp_ensure_alloc(void)
 {
+	if (smp_ready)
+		return true;
 	if (!smp_sets)
 		smp_sets = (SmpJitEntry (*)[SMP_WAYS])memalign(64, SMP_SETS * sizeof(*smp_sets));
 	if (!smp_code)
 		smp_code = (uint32_t *)memalign(64, SMP_CODE_WORDS * sizeof(uint32_t));
 	if (!smp_sets || !smp_code)
 	{
-		smp_ready = false;
 		memset((void *)(0x70000000u + SPR_SWCODE), 0, 32);
-		return;
+		return false;
 	}
 	*(void **)(0x70000000u + SPR_SHASH) = (void *)&smp_sets[0][0];
 	smp_ready = true;
 	ps2_smp_jit_full_reset();
+	return true;
+}
+
+void ps2_smp_jit_init(void)
+{
+	memset((void *)(0x70000000u + SPR_SWCODE), 0, 32);
+	if (ps2_smp_jit_enabled)
+		smp_ensure_alloc();
 }
 
 void ps2_smp_jit_reset(void)
@@ -2115,7 +2128,7 @@ static const SmpJitEntry *smp_compile_block(uint32_t tag, uint32_t key_hi, uint1
 
 bool ps2_smp_jit_exec(void)
 {
-	if (__builtin_expect(!ps2_smp_jit_enabled || !smp_ready, 0))
+	if (__builtin_expect(!ps2_smp_jit_enabled || (!smp_ready && !smp_ensure_alloc()), 0))
 		return false;
 
 	SNES::SMP &s = SNES::smp;

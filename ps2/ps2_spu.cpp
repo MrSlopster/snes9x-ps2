@@ -18,12 +18,16 @@ extern "C" {
 #include "ps2_net.h"
 
 static SifRpcClientData_t client __attribute__((aligned(64)));
+static SifRpcClientData_t brr_client __attribute__((aligned(64)));
 static unsigned char upload_buf[sizeof(snesspu_upload) + SNESSPU_UPLOAD_MAX + 64] __attribute__((aligned(64)));
+static unsigned char brr_buf[sizeof(snesspu_upload_brr) + SNESSPU_BRR_MAX_BLOCKS * 9 + 64]
+	__attribute__((aligned(64)));
 static unsigned char event_buf[sizeof(snesspu_batch) + SNESSPU_BATCH_MAX * sizeof(snesspu_event) + 64]
 	__attribute__((aligned(64)));
 static unsigned int result[16] __attribute__((aligned(64)));
 
 static bool bound = false;
+static bool brr_bound = false;
 static bool core_ready = false;
 static bool enabled = false;
 static char status[64] = "not tried";
@@ -51,6 +55,13 @@ static void wait_idle(void)
 		;
 }
 
+static void wait_brr_idle(void)
+{
+	if (brr_bound)
+		while (sceSifCheckStatRpc(&brr_client))
+			;
+}
+
 static bool bind(void)
 {
 	if (bound)
@@ -60,20 +71,24 @@ static bool bind(void)
 	/* The server registers from its own thread: give it a moment. */
 	for (int tries = 0; tries < 200; tries++)
 	{
-		if (sceSifBindRpc(&client, SNESSPU_RPC_ID, 0) >= 0 && client.server)
-		{
+		if (!bound && sceSifBindRpc(&client, SNESSPU_RPC_ID, 0) >= 0 && client.server)
 			bound = true;
+		if (!brr_bound && sceSifBindRpc(&brr_client, SNESSPU_RPC_BRR_ID, 0) >= 0 && brr_client.server)
+			brr_bound = true;
+		if (bound && brr_bound)
 			return true;
-		}
 		for (volatile int i = 0; i < 100000; i++)
 			;
 	}
+	if (bound)
+		return true;
 	printf("snesspu: RPC bind failed\n");
 	return false;
 }
 
 static void call(int cmd, void *send, int size)
 {
+	wait_brr_idle();
 	wait_idle();
 	sceSifCallRpc(&client, cmd, 0, send, size, result, sizeof(result), NULL, NULL);
 }
@@ -94,7 +109,20 @@ static void backend_upload_brr(uint32_t addr, uint32_t max_size, uint16_t n_lead
 {
 	PROF_SCOPE(PROF_IOP);
 	uint32_t brr_bytes = ((uint32_t)n_lead + (uint32_t)n_loop) * 9u;
-	wait_idle(); /* previous async upload/batch finished reading upload_buf */
+	if (brr_bound)
+	{
+		wait_brr_idle();
+		snesspu_upload_brr *u = (snesspu_upload_brr *)brr_buf;
+		u->addr = addr;
+		u->max_size = max_size;
+		u->n_lead = n_lead;
+		u->n_loop = n_loop;
+		memcpy(brr_buf + sizeof(*u), brr, brr_bytes);
+		sceSifCallRpc(&brr_client, SNESSPU_CMD_UPLOAD_BRR, SIF_RPC_M_NOWAIT, brr_buf, sizeof(*u) + brr_bytes,
+			      NULL, 0, NULL, NULL);
+		return;
+	}
+	wait_idle();
 	snesspu_upload_brr *u = (snesspu_upload_brr *)upload_buf;
 	u->addr = addr;
 	u->max_size = max_size;
@@ -166,6 +194,7 @@ static void log_status(unsigned now)
 		unsigned char pad[128];
 	} reply __attribute__((aligned(64)));
 	snesspu_status &st = reply.st;
+	wait_brr_idle();
 	wait_idle();
 	memset(&reply, 0, sizeof(reply));
 	sceSifCallRpc(&client, SNESSPU_CMD_STATUS, 0, NULL, 0, &reply, sizeof(st), NULL, NULL);

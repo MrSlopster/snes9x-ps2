@@ -51,6 +51,9 @@ static int timing_hack_denominator = 256;
    if necessary on game load. */
 static uint32 ratio_numerator = APU_NUMERATOR_NTSC;
 static uint32 ratio_denominator = APU_DENOMINATOR_NTSC;
+#ifdef _EE
+static uint32 ee_recip_den = (uint32)((1ULL << 32) / APU_DENOMINATOR_NTSC);
+#endif
 
 static double dynamic_rate_multiplier = 1.0;
 } // namespace spc
@@ -251,6 +254,36 @@ static inline int S9xAPUGetClockRemainder(int32 cpucycles)
            spc::ratio_denominator;
 }
 
+#ifdef _EE
+static inline uint32 S9xAPUDivDen(uint32 x, uint32 *out_rem)
+{
+    uint32 q = (uint32)(((uint64)x * spc::ee_recip_den) >> 32);
+    uint32 r = x - q * spc::ratio_denominator;
+    if (r >= spc::ratio_denominator)
+    {
+        q++;
+        r -= spc::ratio_denominator;
+    }
+    if (out_rem)
+        *out_rem = r;
+    return q;
+}
+
+static inline int S9xAPUAdvanceClock(int32 cpucycles)
+{
+    int32 delta = cpucycles - spc::reference_time;
+    if (__builtin_expect(delta >= 0, 1))
+    {
+        uint64 x64 = (uint64)spc::ratio_numerator * (uint32)delta + spc::remainder;
+        if (__builtin_expect(x64 <= 0xFFFFFFFFULL, 1))
+            return (int)S9xAPUDivDen((uint32)x64, &spc::remainder);
+    }
+    int cycles = S9xAPUGetClock(cpucycles);
+    spc::remainder = S9xAPUGetClockRemainder(cpucycles);
+    return cycles;
+}
+#endif
+
 uint8 S9xAPUReadPort(int port)
 {
     S9xAPUExecute();
@@ -292,17 +325,26 @@ static void S9xAPUFlushPending(void)
     /* In fast sound mode the DSP produces no samples and reads RAM only
      * for sample directory entries and block headers: it is caught up
      * once per batch (and, as always, whenever the SPC700 touches a DSP
-     * register), which lets it take its voices through long runs. */
+     * register), so all pending SPC700 scanline slices can also coalesce
+     * into one continuous run (unlocking multi-scanline idle skips). */
     const bool fast = SNES::dsp.spc_dsp.fast_active();
+    if (fast)
+    {
+        int total = 0;
+        for (int i = 0; i < apu_npending; i++)
+            total += apu_pending[i];
+        SNES::smp.clock -= total;
+        SNES::smp.enter();
+        SNES::dsp.synchronize();
+        apu_npending = 0;
+        return;
+    }
     for (int i = 0; i < apu_npending; i++)
     {
         SNES::smp.clock -= apu_pending[i];
         SNES::smp.enter();
-        if (!fast)
-            SNES::dsp.synchronize();
-    }
-    if (fast)
         SNES::dsp.synchronize();
+    }
     apu_npending = 0;
 }
 #endif
@@ -312,9 +354,11 @@ void S9xAPUExecute(void)
 #ifdef _EE
     if (apu_npending)
         S9xAPUFlushPending();
-#endif
+    int cycles = S9xAPUAdvanceClock(CPU.Cycles);
+#else
     int cycles = S9xAPUGetClock(CPU.Cycles);
     spc::remainder = S9xAPUGetClockRemainder(CPU.Cycles);
+#endif
     SNES::smp.clock -= cycles;
     SNES::smp.enter();
 
@@ -347,8 +391,8 @@ int S9xAPUHandshakeSkip(int32 c, int32 kmax)
     if (kmax <= 0 || c <= 0 || apu_npending || since < 0 || since >= c || e < 0)
         return 0;
 
-    const int num = spc::ratio_numerator, den = spc::ratio_denominator, rem = spc::remainder;
-    #define APU_F(m) ((num * ((m) * c) + rem) / den)
+    const uint32 num = spc::ratio_numerator, rem = spc::remainder;
+    #define APU_F(m) ((int)S9xAPUDivDen(num * (uint32)((m) * c) + rem, NULL))
 
     int write_before = -1;
     int budget = APU_F(kmax) - e;
@@ -363,8 +407,10 @@ int S9xAPUHandshakeSkip(int32 c, int32 kmax)
         k = m - 1;
     }
 
-    SNES::smp.clock = e + spent - APU_F(k);
-    spc::remainder = (num * (k * c) + rem) % den;
+    uint32 new_rem = 0;
+    int f_k = (int)S9xAPUDivDen(num * (uint32)(k * c) + rem, &new_rem);
+    SNES::smp.clock = e + spent - f_k;
+    spc::remainder = new_rem;
     spc::reference_time += k * c;
     #undef APU_F
     return k;
@@ -375,8 +421,7 @@ void S9xAPUEndScanline(void)
 {
 #ifdef _EE
     /* S9xAPUExecute's arithmetic now, its SPC700/DSP work later. */
-    apu_pending[apu_npending++] = S9xAPUGetClock(CPU.Cycles);
-    spc::remainder = S9xAPUGetClockRemainder(CPU.Cycles);
+    apu_pending[apu_npending++] = S9xAPUAdvanceClock(CPU.Cycles);
     S9xAPUSetReferenceTime(CPU.Cycles);
     if (apu_npending >= APU_BATCH_LINES)
         S9xAPUFlushPending();
@@ -403,6 +448,9 @@ void S9xAPUTimingSetSpeedup(int ticks)
     spc::ratio_numerator = Settings.PAL ? APU_NUMERATOR_PAL : APU_NUMERATOR_NTSC;
     spc::ratio_denominator = Settings.PAL ? APU_DENOMINATOR_PAL : APU_DENOMINATOR_NTSC;
     spc::ratio_denominator = spc::ratio_denominator * spc::timing_hack_denominator / spc::timing_hack_numerator;
+#ifdef _EE
+    spc::ee_recip_den = (uint32)((1ULL << 32) / spc::ratio_denominator);
+#endif
 
     UpdatePlaybackRate();
 }

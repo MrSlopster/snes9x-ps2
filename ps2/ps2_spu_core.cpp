@@ -240,6 +240,7 @@ void spu_core_init(const uint8_t *ram, const SpuBackend *b)
 
 void spu_core_reset(unsigned time)
 {
+	spu_core_forget_samples();
 	for (int v = 0; v < SNESSPU_VOICES; v++)
 	{
 		sent[v].vol_l = sent[v].vol_r = 0;

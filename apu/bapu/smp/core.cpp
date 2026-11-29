@@ -120,8 +120,13 @@ uint8 SMP::ee_read_slow(uint16 addr) {
 void SMP::ee_enter() {
   if(clock >= 0) return;
 #ifdef _MIPS_ARCH_R5900
-  if(opcode_cycle == 0 && ps2_smp_jit_exec()) {
-    if(clock >= 0) return;
+  bool try_jit = (ps2_smp_jit_enabled != 0);
+  if(try_jit && opcode_cycle == 0) {
+    if(ps2_smp_jit_exec()) {
+      if(clock >= 0) return;
+    } else {
+      try_jit = false;
+    }
   }
 #endif
 
@@ -186,11 +191,15 @@ void SMP::ee_enter() {
       #include "core/oppseudo_rmw.cpp"
     }
 #ifdef _MIPS_ARCH_R5900
-    if(opcode_cycle == 0 && (int)(clock + cyc) < -16) {
+    if(try_jit && opcode_cycle == 0 && (int)(clock + cyc) < -16) {
       tick(cyc);
       cyc = 0;
-      if(ps2_smp_jit_exec() && clock >= 0)
-        break;
+      if(ps2_smp_jit_exec()) {
+        if(clock >= 0)
+          break;
+      } else {
+        try_jit = false;
+      }
     }
 #endif
   } while((int)(clock + cyc) < 0);

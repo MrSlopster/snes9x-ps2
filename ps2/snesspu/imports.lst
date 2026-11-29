@@ -7,6 +7,12 @@ I_GetSystemTime
 I_SysClock2USec
 thbase_IMPORTS_end
 
+thsemap_IMPORTS_start
+I_CreateSema
+I_WaitSema
+I_SignalSema
+thsemap_IMPORTS_end
+
 sysclib_IMPORTS_start
 I_memcpy
 I_memcmp

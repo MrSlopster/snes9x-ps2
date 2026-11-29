@@ -1585,70 +1585,83 @@ int SPC_DSP::fast_run( int n )
 
 		m.t_adsr0 = VREG(v->regs,adsr0);
 
-		for ( ; j < n; j++ )
+		if ( v->env || v->env_mode != env_release )
 		{
-			// Silent and released: stays so (see fast_sample)
-			if ( !v->env && v->env_mode == env_release )
-				break;
-
-			int const header = ram [brr_addr];
-			envx = v->env >> 4;
-
-			if ( (header & 3) == 1 )
+			int header = ram [brr_addr];
+			for ( ; j < n; )
 			{
-				v->env_mode = env_release;
-				v->env      = 0;
-				quiet       = 0;
-			}
+				if ( !v->env && v->env_mode == env_release )
+					break;
 
-			if ( quiet )
-				quiet--;
-			else
-			{
-				int c = counter0 - 1 - j;
-				if ( c < 0 )
-					c += simple_counter_range;
-				m.counter = c;
-
-				int const env0 = v->env;
-				env_mode_t const mode0 = v->env_mode;
-				run_envelope( v );
-				if ( v->env == env0 && v->env_mode == mode0 )
+				if ( quiet > 0 && (header & 3) != 1 && interp_pos < 0x4000 )
 				{
-					// Nothing moved. With the same inputs nothing will until
-					// the counter next fires for this rate - and if it fired
-					// just now, not then either. Division-free reciprocal
-					// (exact for all x < 32768).
-					if ( ee_env_rate == 0 || ee_env_rate == 31 )
-						quiet = n;
-					else
+					int const rem = quiet < (n - j) ? quiet : (n - j);
+					if ( interp_pos + (rem - 1) * pitch < 0x4000 )
 					{
-						unsigned const rate = counter_rates [ee_env_rate];
-						unsigned const x    = (unsigned) c + counter_offsets [ee_env_rate];
-						unsigned const q    = (unsigned) (((uint64_t) x * ee_rate_recip [ee_env_rate]) >> 32);
-						unsigned const wait = x - q * rate;
-						quiet = wait ? (int) wait - 1 : n;
+						envx        = v->env >> 4;
+						interp_pos += rem * pitch;
+						j          += rem;
+						quiet      -= rem;
+						continue;
 					}
 				}
-			}
 
-			if ( f.on && v->env_mode == env_release )
-			{
-				f.on = false;
-				fast_sink->key_off( fast_time + j, i );
-			}
+				envx = v->env >> 4;
 
-			if ( interp_pos >= 0x4000 && (brr_offset += 2) >= brr_block_size )
-			{
-				brr_addr = (brr_addr + brr_block_size) & 0xFFFF;
-				if ( header & 1 )
+				if ( (header & 3) == 1 )
 				{
-					brr_addr = GET_LE16A( &ram [(m.t_dir * 0x100 + VREG(v->regs,srcn) * 4 + 2) & 0xFFFF] );
-					endx |= v->vbit;
+					v->env_mode = env_release;
+					v->env      = 0;
+					quiet       = 0;
 				}
-				brr_offset = 1;
+
+				if ( quiet )
+					quiet--;
+				else
+				{
+					int c = counter0 - 1 - j;
+					if ( c < 0 )
+						c += simple_counter_range;
+					m.counter = c;
+
+					int const env0 = v->env;
+					env_mode_t const mode0 = v->env_mode;
+					run_envelope( v );
+					if ( v->env == env0 && v->env_mode == mode0 )
+					{
+						if ( ee_env_rate == 0 || ee_env_rate == 31 )
+							quiet = n;
+						else
+						{
+							unsigned const rate = counter_rates [ee_env_rate];
+							unsigned const x    = (unsigned) c + counter_offsets [ee_env_rate];
+							unsigned const q    = (unsigned) (((uint64_t) x * ee_rate_recip [ee_env_rate]) >> 32);
+							unsigned const wait = x - q * rate;
+							quiet = wait ? (int) wait - 1 : n;
+						}
+					}
+				}
+
+				if ( f.on && v->env_mode == env_release )
+				{
+					f.on = false;
+					fast_sink->key_off( fast_time + j, i );
+				}
+
+				if ( interp_pos >= 0x4000 && (brr_offset += 2) >= brr_block_size )
+				{
+					brr_addr = (brr_addr + brr_block_size) & 0xFFFF;
+					if ( header & 1 )
+					{
+						brr_addr = GET_LE16A( &ram [(m.t_dir * 0x100 + VREG(v->regs,srcn) * 4 + 2) & 0xFFFF] );
+						endx |= v->vbit;
+					}
+					brr_offset = 1;
+					header = ram [brr_addr];
+				}
+				interp_pos = (interp_pos & 0x3FFF) + pitch;
+				j++;
 			}
-			interp_pos = (interp_pos & 0x3FFF) + pitch;
 		}
 
 		// The rest of the run, silent: only the sample position moves
@@ -1661,6 +1674,12 @@ int SPC_DSP::fast_run( int n )
 			{
 				f.on = false;
 				fast_sink->key_off( fast_time + j, i );
+			}
+			int const rem = n - j;
+			if ( interp_pos < 0x4000 && interp_pos + (rem - 1) * pitch < 0x4000 )
+			{
+				interp_pos += rem * pitch;
+				j = n;
 			}
 			for ( ; j < n; j++ )
 			{

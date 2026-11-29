@@ -47,8 +47,11 @@ struct Ps2Config
 };
 
 extern Ps2Config ps2_cfg;
+extern int ps2_bench_frames;
+extern bool ps2_bench_mode;
 
 void ps2_config_defaults(void);
+bool ps2_config_set_kv(const char *key, const char *val);
 /* Missing file or unknown keys keep the defaults. */
 void ps2_config_load(void);
 bool ps2_config_save(void);

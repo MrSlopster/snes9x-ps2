@@ -522,10 +522,62 @@ int main(int argc, char **argv)
 	if (ps2_cfg.netlog)
 		ps2_net_start();
 
-	/* ROM: argv[1] when the loader passes one, otherwise the on-screen
-	 * browser (starting in <base>/roms). Without a pad driver the browser
-	 * cannot be used: fall back to the first ROM in <base>/roms. */
-	std::string rom_path = (argc > 1) ? argv[1] : "";
+	/* ROM: argv[1..] when the loader passes one, or <base>/bench.cfg when
+	 * bench=1 is set in ps2.cfg (avoids ps2link's 256-byte execee argv cap),
+	 * otherwise the on-screen browser. */
+	FILE *bench_fp = NULL;
+	if (ps2_bench_mode)
+	{
+		std::string bpath = std::string(ps2_base_dir()) + "/bench.cfg";
+		bench_fp = fopen(bpath.c_str(), "r");
+	}
+	int cli_idx = 1;
+	auto next_cli_rom = [&]() -> std::string {
+		if (bench_fp)
+		{
+			char line[256];
+			while (fgets(line, sizeof(line), bench_fp))
+			{
+				line[strcspn(line, "\r\n")] = 0;
+				if (!line[0] || line[0] == '#')
+					continue;
+				if (!strncmp(line, "run=", 4))
+					return std::string(line + 4);
+				char *eq = strchr(line, '=');
+				if (eq)
+				{
+					*eq = 0;
+					ps2_config_set_kv(line, eq + 1);
+					ps2_config_apply_core();
+				}
+			}
+			fclose(bench_fp);
+			bench_fp = NULL;
+			return std::string();
+		}
+		while (cli_idx < argc)
+		{
+			const char *arg = argv[cli_idx++];
+			if (!strncmp(arg, "cfg:", 4))
+			{
+				char buf[256];
+				snprintf(buf, sizeof(buf), "%s", arg + 4);
+				char *eq = strchr(buf, '=');
+				if (eq)
+				{
+					*eq = 0;
+					ps2_config_set_kv(buf, eq + 1);
+					ps2_config_apply_core();
+				}
+				continue;
+			}
+			return std::string(arg);
+		}
+		return std::string();
+	};
+
+	std::string rom_path = next_cli_rom();
+	const bool cli_batch = (ps2_bench_mode || argc > 2 || ps2_bench_frames > 0);
 	std::string load_error, failed_name;
 	std::string start_dir = ps2_cfg.last_dir.empty()
 					? std::string(ps2_rom_base_dir()) + "/roms"
@@ -579,13 +631,15 @@ int main(int argc, char **argv)
 	S9xCheatsEnable();
 	ps2_menu_status("Loading", Memory.ROMFilename.c_str(), "Loading save data...");
 	ps2_dirs_rom_loaded();
-	Memory.LoadSRAM(ps2_sram_load_path().c_str());
+	if (!cli_batch)
+		Memory.LoadSRAM(ps2_sram_load_path().c_str());
 
 	/* Stays on screen until the first emulated frame replaces it: if it
 	 * never goes away, emulation (or the first audio push) is stuck. */
 	ps2_menu_status("Loading", Memory.ROMFilename.c_str(), "Starting game...");
 
 	Settings.StopEmulation = FALSE;
+	IPPU.TotalEmulatedFrames = 0;
 
 	ps2_renderer_apply();
 	ps2_gs_reset();
@@ -594,7 +648,12 @@ int main(int argc, char **argv)
 	ps2_log_storage("at game start", 0);
 	ps2_watchdog_arm(true);
 
-	printf("Starting emulation\n");
+	if (cli_batch)
+		printf("=== BENCH_START %s (frames=%d sound=%d renderer=%d gs_compare=%d jit=%d smp_jit=%d) ===\n",
+		       rom_path.c_str(), ps2_bench_frames, ps2_cfg.sound, ps2_cfg.renderer,
+		       ps2_cfg.gs_compare ? 1 : 0, ps2_jit_enabled, ps2_smp_jit_enabled);
+	else
+		printf("Starting emulation\n");
 
 	bool load_other = false;
 	while (!Settings.StopEmulation)
@@ -624,6 +683,21 @@ int main(int argc, char **argv)
 		PS2_STAGE("profiler");
 		ps2_prof_frame();
 		ps2_watchdog_kick();
+
+		if (ps2_bench_frames > 0 && (int)IPPU.TotalEmulatedFrames >= ps2_bench_frames)
+			break;
+	}
+
+	if (cli_batch)
+	{
+		printf("=== BENCH_END %s (%u frames) ===\n", rom_path.c_str(), (unsigned)IPPU.TotalEmulatedFrames);
+		ps2_watchdog_arm(false);
+		ps2_sound_pause();
+		rom_path = next_cli_rom();
+		if (!rom_path.empty())
+			continue;
+		printf("=== BENCH_ALL_DONE ===\n");
+		break;
 	}
 
 	printf("Saving SRAM: %s\n", S9xGetFilename(".srm", SRAM_DIR).c_str());

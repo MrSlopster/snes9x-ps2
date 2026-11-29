@@ -11,7 +11,8 @@
  * samples (32 kHz) of emulated time; the IOP plays them back against real
  * time, a fixed delay behind the newest event batch. */
 
-#define SNESSPU_RPC_ID 0x534E5350 /* 'SNSP' */
+#define SNESSPU_RPC_ID 0x534E5350     /* 'SNSP' */
+#define SNESSPU_RPC_BRR_ID 0x534E5342 /* 'SNSB' - low-priority async BRR worker */
 
 enum
 {

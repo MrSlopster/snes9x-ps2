@@ -114,16 +114,17 @@ Measured over ps2link with `show_fps=3` (PMC lines) and `psamp_all=1`
 
 | Area | Files |
 | --- | --- |
-| Main loop, settings, pacing | `ps2/ps2_main.cpp`, `ps2_config.*`, `ps2_menu.*` |
-| Video (GS, double buffer) | `ps2/ps2_video.*` |
-| GS renderer (tiles as GS sprites) | `ps2/ps2_gs.*`, hooks in `gfx.cpp` / `gfx.h` / `ppu.h` (`S9xGS*`) |
-| IOP modules | `ps2/ps2_iop.*`, `ps2/snesspu/` |
-| Accurate sound output | `ps2/s9x_sound_driver_audsrv.*` |
-| Fast sound (SPU2 voices) | `ps2/ps2_spu.*`, `ps2_spu_core.*`, `ps2_brr_adpcm.*`, `apu/bapu/dsp/SPC_DSP.*` (`fast_*`) |
-| 65816 idle-loop skipping | `ps2/ps2_idle.*`, hooks in `cpumacro.h` (branches), `cpuexec.cpp` (interrupts), `cpu.cpp` / `snapshot.cpp` (reset) |
-| 65816 R5900 dynamic recompiler (JIT) | `ps2/ps2_jit.*`, `ps2/ps2_jit_asm.S`, Scratchpad filter in `cpuexec.cpp` (`jit=0` in `ps2.cfg` disables) |
-| SPC700 loop, idle skip, lazy timers | `apu/bapu/smp/` (`ee_*`) |
-| Deferred APU queue, handshake skip | `apu/apu.cpp` |
+| Main loop, settings, pacing, `bench=1` runner | `ps2/ps2_main.cpp`, `ps2_config.*`, `ps2_menu.*` |
+| EE 16 KB Scratchpad layout (`0x70000000-0x70003FFF`) | `ps2/ps2_spad.*`, `memmap.h` (`S9xLowWRAM` at `0x70002000`) |
+| Video (GS, double buffer, 512-wide hi-res) | `ps2/ps2_video.*` |
+| GS renderer (Modes 0-7, Hi-Res, EXTBG, Direct Colour, Mosaic, brightness math, VU0/MMI/UCAB) | `ps2/ps2_gs.*`, `tile.cpp`, hooks in `gfx.cpp` / `gfx.h` / `ppu.h` (`S9xGS*`) |
+| IOP modules & R3000A BRR->ADPCM + SPU2 Core 1 echo | `ps2/ps2_iop.*`, `ps2/snesspu/` (`SNESSPU_RPC_ID` + async `SNESSPU_RPC_BRR_ID`) |
+| Accurate sound output & packed Gaussian DSP table | `ps2/s9x_sound_driver_audsrv.*`, `apu/bapu/dsp/SPC_DSP.cpp` (`ee_gauss4`) |
+| Fast sound (SPU2 voices + hardware echo) | `ps2/ps2_spu.*`, `ps2_spu_core.*`, `ps2_brr_adpcm.*`, `apu/bapu/dsp/SPC_DSP.*` (`fast_*`) |
+| 65816 idle-loop & inert H-event skipping, DMA batching | `ps2/ps2_idle.*`, `cpuexec.cpp`, `dma.cpp` (`s9x_dma_safe_bytes`) |
+| 65816 R5900 dynamic recompiler (ROM + guarded Upper WRAM) | `ps2/ps2_jit.*`, `ps2/ps2_jit_asm.S`, Scratchpad filter in `cpuexec.cpp` (`jit=0` disables) |
+| SPC700 loop, idle skip, lazy timers, opt-in R5900 JIT | `apu/bapu/smp/` (`ee_*`), `ps2/ps2_smp_jit.*`, `ps2/ps2_smp_jit_asm.S` (`smp_jit=1` enables) |
+| Deferred APU queue, division-free clock, handshake skip | `apu/apu.cpp` |
 | Profiler | `ps2/ps2_prof.*` |
 | Hang watchdog (reports the stuck PC and stage over the network log) | `ps2/ps2_watchdog.*` |
 | Network log | `ps2/ps2_net.*` (settings from `mc0:/SYS-CONF/IPCONFIG.DAT`) |
@@ -136,9 +137,15 @@ Measured over ps2link with `show_fps=3` (PMC lines) and `psamp_all=1`
   loaded: check `ps2_iop_*_ok()` first.
 - ps2sdk libsd: `sceSdSetCoreAttr(SD_CORE_NOISE_CLK, ...)` corrupts the
   core attribute register (clears the unmute bit: silence on a real SPU2,
-  fine in PCSX2). Write the field directly.
+  fine in PCSX2). Write `CORE_ATTR` (`0xBF90019A + (core << 10)`) directly,
+  preserving `ATTR_ON | ATTR_UNMUTE | ATTR_EX_INPUT` (`0xC001`) alongside
+  noise clock and `ATTR_EFFECT_EN` (`0x0080`), and OR `0x0300` into
+  `SD_PARAM_MMIX` rather than overwriting Core 0 passthrough bits.
 - SIF RPC replies are transferred in 16-byte units: pad receive buffers.
-- PCSX2's log drops `printf` lines longer than about 250 characters.
+- PCSX2's log drops `printf` lines longer than about 250 characters, and
+  `ps2link`'s `execee` request packet caps total `argv` at 256 bytes (use
+  `bench=1` in `ps2.cfg` + `<base>/bench.cfg` to run multi-ROM console
+  sweeps in a single `ps2link` session without `ps2client reset`).
 - GIF REGLIST packets ignore the tag's PRIM field: set the PRIM register
   with an A+D packet first.
 - A 4-bit texture's palette is the 8x2 image at its CLUT base pointer; the
@@ -148,9 +155,21 @@ Measured over ps2link with `show_fps=3` (PMC lines) and `psamp_all=1`
   `SuperFXClockMultiplier` must be set).
 - MIPS `jal` sets `$ra = PC + 8` before executing its branch delay slot:
   never read the incoming `$ra` inside a `jal` delay slot.
+- R5900 VU0 Macro `qmfc2` does **not** interlock with preceding COP2
+  instructions (`vitof0`, `vmul`, `vadd`) and silently reads the stale `$vf`
+  value on hardware; always use `qmfc2.i`.
+- `CMemory::MAX_ROM_SIZE` is `9 MB` (`0x900000`) under `#ifdef _EE` rather
+  than upstream's `16 MB`, keeping `ROMStorage` + JIT caches + GS UCAB
+  streams comfortably below `_stack=0x01ec8000` (`ps2link` uses the top
+  1.1 MB of the 32 MB EE RAM).
 - On the R5900 (16 KB I$, 8 KB D$, 64-entry BTAC), a 65816 JIT loses to the
   interpreter if block chaining probes a large RDRAM table via `jr`, inlines
   long address-range sequences at every memory op, or retries entry on every
   interpreter step near H-events; direct J-type block linking, extended
   basic blocks across untaken `Bcc`, and Scratchpad ROM-bitmap / L0-cache /
   cycle-floor filtering keep I$, D$, and BTAC misses below the interpreter.
+  Conversely, the SPC700 JIT (`ps2_smp_jit.*`) is kept opt-in (`smp_jit=1`):
+  an SPC700 batch runs only ~300 instructions across ~700+ music-driver
+  blocks (~187 KB), executing each compiled cache line ~1x per batch and
+  doubling APU I$/D$ misses (`5.6k/3.1k -> 10.0k/5.3k`, `+0.60 ms` on
+  F-Zero) compared to `-Os` `SMP::ee_enter()` (~12 KB active code).
