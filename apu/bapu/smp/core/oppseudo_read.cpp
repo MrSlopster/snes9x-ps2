@@ -1,3 +1,10 @@
+#ifndef SMP_CYC_BEGIN
+  #define SMP_CYC_BEGIN   switch(++opcode_cycle) {
+  #define SMP_CYC_CASE(n) case n:
+  #define SMP_CYC_NEXT    break;
+  #define SMP_CYC_END     opcode_cycle = 0; break; }
+#endif
+
 case 0x88: {
   rd = op_readpc();
   regs.B.a = op_adc(regs.B.a, rd);
@@ -117,16 +124,14 @@ case 0x3e: {
 }
 
 case 0x7e: {
-  switch(++opcode_cycle) {
-  case 1:
+  SMP_CYC_BEGIN
+  SMP_CYC_CASE(1)
     dp = op_readpc();
-    break;
-  case 2:
+    SMP_CYC_NEXT
+  SMP_CYC_CASE(2)
     rd = op_readdp(dp);
     regs.B.y = op_cmp(regs.B.y, rd);
-    opcode_cycle = 0;
-    break;
-  }
+    SMP_CYC_END
   break;
 }
 

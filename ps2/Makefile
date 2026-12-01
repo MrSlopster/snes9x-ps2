@@ -92,9 +92,9 @@ irx_snesspu.c: snesspu/snesspu.irx
 # DSP code; 16.9 KB at -O2) and op_step is 38 KB (27 KB at -Os). Judge
 # changes here with the hardware counters (Overlay: Profiler+PMC), not
 # PCSX2, which does not model the cache.
-bapu-dsp-sdsp.o: ../apu/bapu/dsp/sdsp.cpp
+bapu-dsp-sdsp.o: ../apu/bapu/dsp/sdsp.cpp ../apu/bapu/dsp/SPC_DSP.cpp ../apu/bapu/dsp/SPC_DSP.h
 	$(EE_CXX_COMPILE) -O2 -c $< -o $@
-bapu-smp-smp.o: ../apu/bapu/smp/smp.cpp
+bapu-smp-smp.o: ../apu/bapu/smp/smp.cpp ../apu/bapu/smp/smp.hpp ../apu/bapu/smp/core.cpp ../apu/bapu/smp/timing.cpp ../apu/bapu/smp/memory.cpp ../apu/bapu/smp/algorithms.cpp ../apu/bapu/smp/iplrom.cpp ../apu/bapu/smp/core/oppseudo_misc.cpp ../apu/bapu/smp/core/oppseudo_mov.cpp ../apu/bapu/smp/core/oppseudo_pc.cpp ../apu/bapu/smp/core/oppseudo_read.cpp ../apu/bapu/smp/core/oppseudo_rmw.cpp
 	$(EE_CXX_COMPILE) -Os -c $< -o $@
 bapu-smp-smp_state.o: ../apu/bapu/smp/smp_state.cpp
 	$(EE_CXX_COMPILE) -c $< -o $@

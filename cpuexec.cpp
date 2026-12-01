@@ -301,7 +301,7 @@ static inline void S9xReschedule (void)
 			break;
 
 		case HC_WRAM_REFRESH_EVENT:
-			if (CPU.V_Counter > SNES_HEIGHT_EXTENDED)
+			if (!PPU.HDMA || CPU.V_Counter > PPU.ScreenHeight)
 			{
 				CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
 				CPU.NextEvent  = Timings.H_Max;

@@ -10,6 +10,10 @@
 #include "apu/apu.h"
 #include "sdd1emu.h"
 #include "spc7110emu.h"
+#ifdef _EE
+#include "ppu.h"
+#include "gfx.h"
+#endif
 #ifdef DEBUGGER
 #include "missing.h"
 #endif
@@ -1539,6 +1543,171 @@ void S9xStartHDMA (void)
 	CPU.CurrentDMAorHDMAChannel = tmpch;
 }
 
+#if defined(_EE) && !defined(DEBUGGER)
+/* Inline fast path for forward HDMA writes to $21xx. Avoids entering the
+ * 10 KB S9xSetPPU switch 2..8 times per scanline on Mode 7 matrix/scroll,
+ * BG scroll, window, palette, and colour-math gradients (100% bit-exact,
+ * including 8-bit B-bus address wrap at $21FF -> $2100). */
+static inline void s9x_hdma_set_ppu (uint8 Byte, uint8 reg)
+{
+	switch (reg)
+	{
+		case 0x00: // INIDISP
+			if (Byte == Memory.FillRAM[0x2100] &&
+			    !((Byte & 0x80) && CPU.V_Counter == PPU.ScreenHeight + FIRST_VISIBLE_LINE))
+				return;
+			S9xSetPPU(Byte, 0x2100);
+			return;
+
+		case 0x0d: // BG1HOFS, M7HOFS
+			PPU.BG[0].HOffset = (Byte << 8) | (PPU.BGnxOFSbyte & ~7) | ((PPU.BG[0].HOffset >> 8) & 7);
+			S9xPPULatchM7(PPU.M7HOFSLatch, PPU.M7HOFS, PPU.M7HOFSLatched);
+			PPU.M7HOFS = (Byte << 8) | PPU.M7byte;
+			PPU.BGnxOFSbyte = Byte;
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x210d] = Byte;
+			return;
+
+		case 0x0e: // BG1VOFS, M7VOFS
+			PPU.BG[0].VOffset = (Byte << 8) | PPU.BGnxOFSbyte;
+			S9xPPULatchM7(PPU.M7VOFSLatch, PPU.M7VOFS, PPU.M7VOFSLatched);
+			PPU.M7VOFS = (Byte << 8) | PPU.M7byte;
+			PPU.BGnxOFSbyte = Byte;
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x210e] = Byte;
+			return;
+
+		case 0x0f: // BG2HOFS
+		case 0x11: // BG3HOFS
+		case 0x13: // BG4HOFS
+		{
+			uint32 bg = (reg - 0x0du) >> 1;
+			PPU.BG[bg].HOffset = (Byte << 8) | (PPU.BGnxOFSbyte & ~7) | ((PPU.BG[bg].HOffset >> 8) & 7);
+			PPU.BGnxOFSbyte = Byte;
+			Memory.FillRAM[0x2100u + reg] = Byte;
+			return;
+		}
+
+		case 0x10: // BG2VOFS
+		case 0x12: // BG3VOFS
+		case 0x14: // BG4VOFS
+		{
+			uint32 bg = (reg - 0x0eu) >> 1;
+			PPU.BG[bg].VOffset = (Byte << 8) | PPU.BGnxOFSbyte;
+			PPU.BGnxOFSbyte = Byte;
+			Memory.FillRAM[0x2100u + reg] = Byte;
+			return;
+		}
+
+		case 0x1b: // M7A
+			PPU.MatrixA = PPU.M7byte | (Byte << 8);
+			PPU.Need16x8Mulitply = TRUE;
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x211b] = Byte;
+			return;
+
+		case 0x1c: // M7B
+			PPU.MatrixB = PPU.M7byte | (Byte << 8);
+			PPU.Need16x8Mulitply = TRUE;
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x211c] = Byte;
+			return;
+
+		case 0x1d: // M7C
+			PPU.MatrixC = PPU.M7byte | (Byte << 8);
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x211d] = Byte;
+			return;
+
+		case 0x1e: // M7D
+			PPU.MatrixD = PPU.M7byte | (Byte << 8);
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x211e] = Byte;
+			return;
+
+		case 0x1f: // M7X
+			S9xPPULatchM7(PPU.CentreXLatch, PPU.CentreX, PPU.CentreXLatched);
+			PPU.CentreX = PPU.M7byte | (Byte << 8);
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x211f] = Byte;
+			return;
+
+		case 0x20: // M7Y
+			S9xPPULatchM7(PPU.CentreYLatch, PPU.CentreY, PPU.CentreYLatched);
+			PPU.CentreY = PPU.M7byte | (Byte << 8);
+			PPU.M7byte = Byte;
+			Memory.FillRAM[0x2120] = Byte;
+			return;
+
+		case 0x21: // CGADD
+			PPU.CGFLIP = 0;
+			PPU.CGFLIPRead = 0;
+			PPU.CGADD = Byte;
+			Memory.FillRAM[0x2121] = Byte;
+			return;
+
+		case 0x22: // CGDATA
+			REGISTER_2122(Byte);
+			Memory.FillRAM[0x2122] = Byte;
+			return;
+
+		case 0x26: // WH0
+		case 0x27: // WH1
+		case 0x28: // WH2
+		case 0x29: // WH3
+			if (Byte != Memory.FillRAM[0x2100u + reg])
+			{
+				if (!S9xGSWindowWrite())
+					FLUSH_REDRAW();
+				if (reg == 0x26)
+					PPU.Window1Left = Byte;
+				else if (reg == 0x27)
+					PPU.Window1Right = Byte;
+				else if (reg == 0x28)
+					PPU.Window2Left = Byte;
+				else
+					PPU.Window2Right = Byte;
+				PPU.RecomputeClipWindows = TRUE;
+				Memory.FillRAM[0x2100u + reg] = Byte;
+			}
+			return;
+
+		case 0x2c: // TM
+		case 0x2d: // TS
+		case 0x2e: // TMW
+		case 0x2f: // TSW
+		case 0x30: // CGWSEL
+		case 0x31: // CGADSUB
+			if (Byte == Memory.FillRAM[0x2100u + reg])
+				return;
+			S9xSetPPU(Byte, 0x2100u + reg);
+			return;
+
+		case 0x32: // COLDATA
+			if (Byte != Memory.FillRAM[0x2132])
+			{
+				if (!S9xGSFixedColourWrite())
+					FLUSH_REDRAW();
+				if (Byte & 0x80)
+					PPU.FixedColourBlue  = Byte & 0x1f;
+				if (Byte & 0x40)
+					PPU.FixedColourGreen = Byte & 0x1f;
+				if (Byte & 0x20)
+					PPU.FixedColourRed   = Byte & 0x1f;
+				Memory.FillRAM[0x2132] = Byte;
+			}
+			return;
+
+		default:
+			S9xSetPPU(Byte, 0x2100u + reg);
+			return;
+	}
+}
+#define HDMA_PPU_WRITE(Val, Off) s9x_hdma_set_ppu((Val), (uint8) (p->BAddress + (Off)))
+#else
+#define HDMA_PPU_WRITE(Val, Off) S9xSetPPU((Val), 0x2100 + p->BAddress + (Off))
+#endif
+
 uint8 S9xDoHDMA (uint8 byte)
 {
 	struct SDMA *p;
@@ -1559,10 +1728,20 @@ uint8 S9xDoHDMA (uint8 byte)
 	// XXX: Not quite right...
 	ADD_CYCLES(Timings.DMACPUSync);
 
+#if defined(_EE) && !defined(DEBUGGER)
+	for (uint32 rem_ch = byte, ch = 0; rem_ch; rem_ch >>= 1, ch++)
+	{
+		if (rem_ch & 1)
+		{
+			d = (int) ch;
+			mask = (uint8) (1u << ch);
+			p = &DMA[ch];
+#else
 	for (mask = 1, p = &DMA[0], d = 0; mask; mask <<= 1, p++, d++)
 	{
 		if (byte & mask)
 		{
+#endif
 			CPU.InWRAMDMAorHDMA = FALSE;
 			CPU.CurrentDMAorHDMAChannel = d;
 
@@ -1617,7 +1796,7 @@ uint8 S9xDoHDMA (uint8 byte)
 						#define DOBYTE(Addr, RegOff) \
 							CPU.InWRAMDMAorHDMA = (ShiftedIBank == 0x7e0000 || ShiftedIBank == 0x7f0000 || \
 								(!(ShiftedIBank & 0x400000) && ((uint16) (Addr)) < 0x2000)); \
-							S9xSetPPU(S9xGetByte(ShiftedIBank + ((uint16) (Addr))), 0x2100 + p->BAddress + (RegOff));
+							HDMA_PPU_WRITE(S9xGetByte(ShiftedIBank + ((uint16) (Addr))), (RegOff));
 
 						switch (p->TransferMode)
 						{
@@ -1691,52 +1870,52 @@ uint8 S9xDoHDMA (uint8 byte)
 							switch (p->TransferMode)
 							{
 								case 0:
-									S9xSetPPU(S9xGetByte(Addr), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									break;
 
 								case 5:
-									S9xSetPPU(S9xGetByte(Addr + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 1), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 1), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									Addr += 2;
 									/* fall through */
 								case 1:
-									S9xSetPPU(S9xGetByte(Addr + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 1), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 1), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									break;
 
 								case 2:
 								case 6:
-									S9xSetPPU(S9xGetByte(Addr + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 1), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 1), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									break;
 
 								case 3:
 								case 7:
-									S9xSetPPU(S9xGetByte(Addr + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 1), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 1), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 2), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 2), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 3), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 3), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									break;
 
 								case 4:
-									S9xSetPPU(S9xGetByte(Addr + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 1), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 1), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 2), 0x2102 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 2), 2);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(S9xGetByte(Addr + 3), 0x2103 + p->BAddress);
+									HDMA_PPU_WRITE(S9xGetByte(Addr + 3), 3);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									break;
 							}
@@ -1747,58 +1926,58 @@ uint8 S9xDoHDMA (uint8 byte)
 							switch (p->TransferMode)
 							{
 								case 0:
-									S9xSetPPU(*HDMAMemPointers[d]++, 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*HDMAMemPointers[d]++, 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									break;
 
 								case 5:
-									S9xSetPPU(*(HDMAMemPointers[d] + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 1), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 1), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMAMemPointers[d] += 2;
 									/* fall through */
 								case 1:
-									S9xSetPPU(*(HDMAMemPointers[d] + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									// XXX: All HDMA should read to MDR first. This one just
 									// happens to fix Speedy Gonzales.
 									OpenBus = *(HDMAMemPointers[d] + 1);
-									S9xSetPPU(OpenBus, 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(OpenBus, 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMAMemPointers[d] += 2;
 									break;
 
 								case 2:
 								case 6:
-									S9xSetPPU(*(HDMAMemPointers[d] + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 1), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 1), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMAMemPointers[d] += 2;
 									break;
 
 								case 3:
 								case 7:
-									S9xSetPPU(*(HDMAMemPointers[d] + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 1), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 1), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 2), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 2), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 3), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 3), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMAMemPointers[d] += 4;
 									break;
 
 								case 4:
-									S9xSetPPU(*(HDMAMemPointers[d] + 0), 0x2100 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 1), 0x2101 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 1), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 2), 0x2102 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 2), 2);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
-									S9xSetPPU(*(HDMAMemPointers[d] + 3), 0x2103 + p->BAddress);
+									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 3), 3);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMAMemPointers[d] += 4;
 									break;
@@ -1881,10 +2060,20 @@ uint8 S9xDoHDMA (uint8 byte)
 		}
 	}
 
+#if defined(_EE) && !defined(DEBUGGER)
+	for (uint32 rem_ch = byte, ch = 0; rem_ch; rem_ch >>= 1, ch++)
+	{
+		if (rem_ch & 1)
+		{
+			d = (int) ch;
+			mask = (uint8) (1u << ch);
+			p = &DMA[ch];
+#else
 	for (mask = 1, p = &DMA[0], d = 0; mask; mask <<= 1, p++, d++)
 	{
 		if (byte & mask)
 		{
+#endif
 			if (p->DoTransfer)
 			{
 				if (p->HDMAIndirectAddressing)

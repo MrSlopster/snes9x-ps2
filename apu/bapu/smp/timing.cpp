@@ -94,36 +94,48 @@ void SMP::ee_idle_check(int displacement) {
 
   if(!same || c == 0 || c > 64 || clock >= 0) return;
   if(regs.p.p) return;                     /* direct page must be $00xx */
-  if(target < 0x0100 || after > 0xffc0) return; /* keep clear of I/O and IPL ROM */
+  if(target < 0x0100 || after <= target) return; /* keep clear of I/O and 16-bit wrap */
+
+  auto fetch_code = [&](uint16 a) -> uint8 {
+    return (a >= 0xffc0 && status.iplrom_enable) ? iplrom[a & 0x3f] : apuram[a];
+  };
 
   /* Decode the body [target, after - 2): loads/compares only, operands
    * limited to immediates, input ports and timer counters. The bytes are
-   * read fresh every time: SPC code lives in RAM. */
+   * read fresh every time: SPC code lives in RAM (or IPL ROM at $ffc0+). */
   bool reads_timer[3] = { false, false, false };
   unsigned cost = 4;  /* the taken branch itself */
   uint16 pos = target, end = after - 2;
   while(pos != end) {
     if((uint16)(end - pos) < 1) return;
-    uint8 op = apuram[pos];
+    uint8 op = fetch_code(pos);
     unsigned len;
-    bool mem_operand = false;
+    uint8 mem_off = 0;
+    bool word_dp = false;
     switch(op) {
       case 0x00: len = 1; cost += 2; break;                            /* NOP */
       case 0xe8: case 0x8d: case 0xcd:                                 /* MOV A/Y/X,#imm */
       case 0x68: case 0xc8: case 0xad: len = 2; cost += 2; break;      /* CMP A/X/Y,#imm */
       case 0xe4: case 0xeb: case 0xf8:                                 /* MOV A/Y/X,dp */
-      case 0x64: case 0x3e: case 0x7e: len = 2; cost += 3; mem_operand = true; break; /* CMP A/X/Y,dp */
+      case 0x64: case 0x3e: case 0x7e: len = 2; cost += 3; mem_off = 1; break; /* CMP A/X/Y,dp */
       case 0xe5: case 0xec: case 0xe9:                                 /* MOV A/Y/X,!abs */
-      case 0x65: case 0x1e: case 0x5e: len = 3; cost += 4; mem_operand = true; break; /* CMP A/X/Y,!abs */
+      case 0x65: case 0x1e: case 0x5e: len = 3; cost += 4; mem_off = 1; break; /* CMP A/X/Y,!abs */
+      case 0x78: len = 3; cost += 5; mem_off = 2; break;               /* CMP dp,#imm */
+      case 0x5a: len = 2; cost += 4; mem_off = 1; word_dp = true; break; /* CMPW YA,dp */
+      case 0xba: len = 2; cost += 5; mem_off = 1; word_dp = true; break; /* MOVW YA,dp */
       default: return;
     }
     if((uint16)(end - pos) < len) return;
-    if(mem_operand) {
+    if(mem_off) {
       /* dp (page 0, checked above) or !abs with a zero high byte */
-      uint8 addr = apuram[(uint16)(pos + 1)];
-      if(len == 3 && apuram[(uint16)(pos + 2)] != 0) return;
-      if(addr >= 0xfd) reads_timer[addr - 0xfd] = true;
-      else if(addr < 0xf4 || addr > 0xf7) return;
+      uint8 addr = fetch_code((uint16)(pos + mem_off));
+      if(len == 3 && mem_off == 1 && fetch_code((uint16)(pos + 2)) != 0) return;
+      if(word_dp) {
+        if(addr < 0xf4 || addr > 0xf6) return;
+      } else {
+        if(addr >= 0xfd) reads_timer[addr - 0xfd] = true;
+        else if(addr < 0xf4 || addr > 0xf7) return;
+      }
     }
     pos += len;
   }

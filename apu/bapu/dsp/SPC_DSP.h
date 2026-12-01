@@ -144,7 +144,11 @@ private:
 		uint8_t regs [register_count];
 
 		// Echo history keeps most recent 8 samples (twice the size to simplify wrap handling)
+#ifdef _EE
+		int echo_hist [echo_hist_size * 2] [2] __attribute__((aligned(8)));
+#else
 		int echo_hist [echo_hist_size * 2] [2];
+#endif
 		int (*echo_hist_pos) [2]; // &echo_hist [0 to 7]
 
 		int every_other_sample; // toggles every sample

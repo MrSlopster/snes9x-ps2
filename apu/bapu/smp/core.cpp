@@ -119,28 +119,51 @@ uint8 SMP::ee_read_slow(uint16 addr) {
 
 void SMP::ee_enter() {
   if(clock >= 0) return;
+  if(opcode_cycle != 0) {
+    do {
+      op_step();
+      if(clock >= 0) return;
+    } while(opcode_cycle != 0);
+  }
 #ifdef _MIPS_ARCH_R5900
   bool try_jit = (ps2_smp_jit_enabled != 0);
-  if(try_jit && opcode_cycle == 0) {
+  if(try_jit) {
     if(ps2_smp_jit_exec()) {
       if(clock >= 0) return;
     } else {
       try_jit = false;
     }
   }
+  bool has_smp_jit = (ps2_smp_jit_stat_blocks != 0);
 #endif
 
-  uint8 *const ram = apuram;
+  if(clock >= -6) {
+    do {
+      op_step();
+    } while(clock < 0);
+    return;
+  }
+
+  uint8 * __restrict__ const ram = apuram;
   unsigned cyc = 0;  /* cycles run, not yet given to tick() */
 
   /* Plain RAM: everything but $00f0-$00ff (I/O) and $ffc0- (IPL ROM, when
-   * enabled). */
+   * enabled). Direct-page ($0000-$01ff) cannot reach $ffc0, saving a test. */
   auto rd8 = [&](uint16 addr) __attribute__((always_inline)) -> uint8 {
     cyc++;
     if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10 || addr >= 0xffc0, 0)) {
       tick(cyc);
       cyc = 0;
       return ee_read_slow(addr);
+    }
+    return ram[addr];
+  };
+  auto rd_dp = [&](uint16 addr) __attribute__((always_inline)) -> uint8 {
+    cyc++;
+    if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10, 0)) {
+      tick(cyc);
+      cyc = 0;
+      return mmio_read(addr);
     }
     return ram[addr];
   };
@@ -153,7 +176,8 @@ void SMP::ee_enter() {
     }
     ram[addr] = data;  //all writes go to RAM, even MMIO writes
 #ifdef _MIPS_ARCH_R5900
-    S9xSmpJitCheckWrite(addr);
+    if(__builtin_expect(has_smp_jit, 0))
+      S9xSmpJitCheckWrite(addr);
 #endif
   };
   auto rdstack = [&]() __attribute__((always_inline)) -> uint8 {
@@ -170,8 +194,11 @@ void SMP::ee_enter() {
     alwaysinline void operator()(unsigned clocks) { cyc += clocks; }
   } io = { cyc };
 
+  uint16 l_rd = rd, l_wr = wr, l_dp = dp, l_bit = bit;
+  unsigned l_op = opcode_number;
+
   #define op_readpc() rd8(regs.pc++)
-  #define op_readdp(addr) rd8((regs.p.p << 8) + ((addr) & 0xff))
+  #define op_readdp(addr) rd_dp((regs.p.p << 8) + ((addr) & 0xff))
   #define op_writedp(addr, data) wr8((regs.p.p << 8) + ((addr) & 0xff), data)
   #define op_readaddr(addr) rd8(addr)
   #define op_writeaddr(addr, data) wr8(addr, data)
@@ -179,11 +206,25 @@ void SMP::ee_enter() {
   #define op_writestack(data) wrstack(data)
   #define op_io io
   #define ee_idle_check(d) do { tick(cyc); cyc = 0; (ee_idle_check)(d); } while(0)
+  #define rd l_rd
+  #define wr l_wr
+  #define dp l_dp
+  #define bit l_bit
+
+  #undef SMP_CYC_BEGIN
+  #undef SMP_CYC_CASE
+  #undef SMP_CYC_NEXT
+  #undef SMP_CYC_END
+  #define EE_SMP_FLAT_OPS
+  #define SMP_CYC_BEGIN
+  #define SMP_CYC_CASE(n)
+  #define SMP_CYC_NEXT
+  #define SMP_CYC_END
 
   do {
-    if(opcode_cycle == 0) opcode_number = op_readpc();
+    l_op = op_readpc();
 
-    switch(opcode_number) {
+    switch(l_op) {
       #include "core/oppseudo_misc.cpp"
       #include "core/oppseudo_mov.cpp"
       #include "core/oppseudo_pc.cpp"
@@ -191,21 +232,30 @@ void SMP::ee_enter() {
       #include "core/oppseudo_rmw.cpp"
     }
 #ifdef _MIPS_ARCH_R5900
-    if(try_jit && opcode_cycle == 0 && (int)(clock + cyc) < -16) {
+    if(__builtin_expect(try_jit, 0) && (int)(clock + cyc) < -16) {
+      rd = l_rd; wr = l_wr; dp = l_dp; bit = l_bit;
+      opcode_number = l_op;
       tick(cyc);
       cyc = 0;
       if(ps2_smp_jit_exec()) {
-        if(clock >= 0)
+        has_smp_jit = (ps2_smp_jit_stat_blocks != 0);
+        l_rd = rd; l_wr = wr; l_dp = dp; l_bit = bit;
+        l_op = opcode_number;
+        if(clock >= -6 || opcode_cycle != 0)
           break;
       } else {
+        has_smp_jit = (ps2_smp_jit_stat_blocks != 0);
         try_jit = false;
       }
     }
 #endif
-  } while((int)(clock + cyc) < 0);
+  } while((int)(clock + cyc) < -6);
 
-  tick(cyc);
-
+  #undef EE_SMP_FLAT_OPS
+  #undef rd
+  #undef wr
+  #undef dp
+  #undef bit
   #undef op_readpc
   #undef op_readdp
   #undef op_writedp
@@ -215,5 +265,10 @@ void SMP::ee_enter() {
   #undef op_writestack
   #undef op_io
   #undef ee_idle_check
+
+  rd = l_rd; wr = l_wr; dp = l_dp; bit = l_bit;
+  opcode_number = l_op;
+  tick(cyc);
+  while(clock < 0) op_step();
 }
 #endif

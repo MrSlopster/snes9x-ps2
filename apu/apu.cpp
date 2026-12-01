@@ -434,7 +434,11 @@ void S9xAPUEndScanline(void)
     SNES::dsp.synchronize();
 #endif
 
+#ifdef _EE
+    if (!SNES::dsp.spc_dsp.fast_active() && spc::resampler.space_filled() >= APU_SAMPLE_BLOCK)
+#else
     if (spc::resampler.space_filled() >= APU_SAMPLE_BLOCK)
+#endif
         S9xLandSamples();
 }
 

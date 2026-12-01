@@ -530,7 +530,7 @@ static bool crossing_is_inert(int32 c, int32 *end)
 			break;
 		case HC_WRAM_REFRESH_EVENT:
 			at += SNES_WRAM_REFRESH_CYCLES;
-			if (CPU.V_Counter > SNES_HEIGHT_EXTENDED)
+			if (!PPU.HDMA || CPU.V_Counter > PPU.ScreenHeight)
 			{
 				which = HC_HCOUNTER_MAX_EVENT;
 				next = Timings.H_Max;

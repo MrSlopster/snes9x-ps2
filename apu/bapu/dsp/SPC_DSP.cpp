@@ -768,12 +768,52 @@ inline void SPC_DSP::decode_brr( voice_t* v )
 
 	// Write to next four samples in circular buffer
 	int* pos = &v->buf [v->buf_pos];
-	int* end;
 	if ( (v->buf_pos += 4) >= brr_buf_size )
 		v->buf_pos = 0;
 
 	// Decode four samples
-	for ( end = pos + 4; pos < end; pos++, nybbles <<= 4 )
+#ifdef _EE
+	int const shift  = header >> 4;
+	int const filter = header & 0x0C;
+	int p1 = pos [brr_buf_size - 1];
+	int p2 = pos [brr_buf_size - 2] >> 1;
+	for ( int k = 0; k < 4; k++, nybbles <<= 4 )
+	{
+		int s = (int16_t) nybbles >> 12;
+		if ( shift <= 12 )
+			s = (s << shift) >> 1;
+		else
+			s &= ~0x7ff;
+
+		if ( filter >= 8 )
+		{
+			s += p1;
+			s -= p2;
+			if ( filter == 8 )
+			{
+				s += p2 >> 4;
+				s += (p1 * -3) >> 6;
+			}
+			else
+			{
+				s += (p1 * -13) >> 7;
+				s += (p2 * 3) >> 4;
+			}
+		}
+		else if ( filter )
+		{
+			s += p1 >> 1;
+			s += (-p1) >> 5;
+		}
+
+		CLAMP16( s );
+		s = (int16_t) (s * 2);
+		pos [k] = pos [k + brr_buf_size] = s;
+		p2 = p1 >> 1;
+		p1 = s;
+	}
+#else
+	for ( int* end = pos + 4; pos < end; pos++, nybbles <<= 4 )
 	{
 		// Extract nybble and sign-extend
 		int s = (int16_t) nybbles >> 12;
@@ -815,6 +855,7 @@ inline void SPC_DSP::decode_brr( voice_t* v )
 		s = (int16_t) (s * 2);
 		pos [brr_buf_size] = pos [0] = s; // second copy simplifies wrap-around
 	}
+#endif
 }
 
 
@@ -969,12 +1010,21 @@ inline VOICE_CLOCK( V3c )
 	}
 
 	// Run envelope for next sample
+#ifdef _EE
+	if ( !v->kon_delay && (v->env || v->env_mode != env_release) )
+		run_envelope( v );
+#else
 	if ( !v->kon_delay )
 		run_envelope( v );
+#endif
 }
 
 inline void SPC_DSP::voice_output( voice_t const* v, int ch )
 {
+#ifdef _EE
+	if ( !m.t_output )
+		return;
+#endif
 	// Apply left/right volume
 	int amp = (m.t_output * (int8_t) VREG(v->regs,voll + ch)) >> 7;
 #ifdef _EE
@@ -1121,24 +1171,97 @@ ECHO_CLOCK( 22 )
 }
 ECHO_CLOCK( 23 )
 {
+#ifdef _MIPS_ARCH_R5900
+	uint64_t const* h64 = (uint64_t const*) &m.echo_hist_pos [1] [0];
+	uint8_t const* regs = m.regs;
+	uint64_t sum12;
+	__asm__ __volatile__ (
+		"ld     $8,   8(%1)\n\t"
+		"ld     $9,  16(%1)\n\t"
+		"pcpyld $8,  $9,  $8\n\t"
+		"lb     $10, 0x1f(%2)\n\t"
+		"lb     $11, 0x2f(%2)\n\t"
+		"pextlw $10, $10, $10\n\t"
+		"pextlw $11, $11, $11\n\t"
+		"pcpyld $10, $11, $10\n\t"
+		"pmulth $8,  $8,  $10\n\t"
+		"psraw  $8,  $8,  6\n\t"
+		"pcpyud $9,  $8,  $8\n\t"
+		"paddw  %0,  $8,  $9\n\t"
+		: "=&r"(sum12)
+		: "r"(h64), "r"(regs)
+		: "$8", "$9", "$10", "$11", "hi", "lo"
+	);
+	m.t_echo_in [0] += (int32_t) (uint32_t) sum12;
+	m.t_echo_in [1] += (int32_t) (uint32_t) (sum12 >> 32);
+#else
 	int l = CALC_FIR( 1, 0 ) + CALC_FIR( 2, 0 );
 	int r = CALC_FIR( 1, 1 ) + CALC_FIR( 2, 1 );
 
 	m.t_echo_in [0] += l;
 	m.t_echo_in [1] += r;
+#endif
 
 	echo_read( 1 );
 }
 ECHO_CLOCK( 24 )
 {
+#ifdef _MIPS_ARCH_R5900
+	uint64_t const* h64 = (uint64_t const*) &m.echo_hist_pos [1] [0];
+	uint8_t const* regs = m.regs;
+	uint64_t sum34;
+	__asm__ __volatile__ (
+		"ld     $8,  24(%1)\n\t"
+		"ld     $9,  32(%1)\n\t"
+		"pcpyld $8,  $9,  $8\n\t"
+		"lb     $10, 0x3f(%2)\n\t"
+		"lb     $11, 0x4f(%2)\n\t"
+		"pextlw $10, $10, $10\n\t"
+		"pextlw $11, $11, $11\n\t"
+		"pcpyld $10, $11, $10\n\t"
+		"pmulth $8,  $8,  $10\n\t"
+		"psraw  $8,  $8,  6\n\t"
+		"pcpyud $9,  $8,  $8\n\t"
+		"paddw  %0,  $8,  $9\n\t"
+		: "=&r"(sum34)
+		: "r"(h64), "r"(regs)
+		: "$8", "$9", "$10", "$11", "hi", "lo"
+	);
+	m.t_echo_in [0] += (int32_t) (uint32_t) sum34 + CALC_FIR( 5, 0 );
+	m.t_echo_in [1] += (int32_t) (uint32_t) (sum34 >> 32) + CALC_FIR( 5, 1 );
+#else
 	int l = CALC_FIR( 3, 0 ) + CALC_FIR( 4, 0 ) + CALC_FIR( 5, 0 );
 	int r = CALC_FIR( 3, 1 ) + CALC_FIR( 4, 1 ) + CALC_FIR( 5, 1 );
 
 	m.t_echo_in [0] += l;
 	m.t_echo_in [1] += r;
+#endif
 }
 ECHO_CLOCK( 25 )
 {
+#ifdef _MIPS_ARCH_R5900
+	uint64_t const* h64 = (uint64_t const*) &m.echo_hist_pos [1] [0];
+	uint8_t const* regs = m.regs;
+	uint64_t tap6, tap7;
+	__asm__ __volatile__ (
+		"ld     $8,  48(%2)\n\t"
+		"ld     $9,  56(%2)\n\t"
+		"pcpyld $8,  $9,  $8\n\t"
+		"lb     $10, 0x6f(%3)\n\t"
+		"lb     $11, 0x7f(%3)\n\t"
+		"pextlw $10, $10, $10\n\t"
+		"pextlw $11, $11, $11\n\t"
+		"pcpyld $10, $11, $10\n\t"
+		"pmulth $8,  $8,  $10\n\t"
+		"psraw  %0,  $8,  6\n\t"
+		"pcpyud %1,  %0,  %0\n\t"
+		: "=&r"(tap6), "=&r"(tap7)
+		: "r"(h64), "r"(regs)
+		: "$8", "$9", "$10", "$11", "hi", "lo"
+	);
+	int l = (int16_t) (m.t_echo_in [0] + (int32_t) (uint32_t) tap6) + (int16_t) (uint32_t) tap7;
+	int r = (int16_t) (m.t_echo_in [1] + (int32_t) (uint32_t) (tap6 >> 32)) + (int16_t) (uint32_t) (tap7 >> 32);
+#else
 	int l = m.t_echo_in [0] + CALC_FIR( 6, 0 );
 	int r = m.t_echo_in [1] + CALC_FIR( 6, 1 );
 
@@ -1147,6 +1270,7 @@ ECHO_CLOCK( 25 )
 
 	l += (int16_t) CALC_FIR( 7, 0 );
 	r += (int16_t) CALC_FIR( 7, 1 );
+#endif
 
 	CLAMP16( l );
 	CLAMP16( r );
@@ -1320,6 +1444,8 @@ void SPC_DSP::set_fast_sink( const fast_sink_t* sink )
 // Report level and pitch changes. Called every fast_scan_period samples.
 void SPC_DSP::fast_scan()
 {
+	if ( !fast_sink->voice )
+		return;
 	int g [5] = { (int8_t) REG(mvoll), (int8_t) REG(mvolr), REG(flg), REG(non), REG(pmon) & 0xFE };
 	if ( g [0] != fast_global [0] || g [1] != fast_global [1] || g [2] != fast_global [2] ||
 			g [3] != fast_global [3] || g [4] != fast_global [4] )

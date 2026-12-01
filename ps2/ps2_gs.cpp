@@ -984,28 +984,504 @@ static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u6
 		run_close();
 }
 
-void S9xGSOBJEnd(void)
+static void flush_obj_recs(void)
 {
-	if (!band_active || !in_obj)
-		return;
-	in_obj = false;
 	if (!obj_count)
 		return;
 	set_ztest(ZTST_ALWAYS);
 	const u64 base_tex0 = atlas[1].tex0;
 	const int clut0 = vram->clut[0] >> 6;
+	unsigned last_flags = 0x100u;
+	u64 tex0 = 0, rgbaq = 0;
 	for (unsigned i = obj_count; i-- > 0;)
 	{
 		const TileRec &t = obj_recs[i];
-		int cbp = clut0 + (t.flags & 15);
-		unsigned c = (t.flags & 0x10) ? 0 : 0x808080;
-		unsigned alpha = (t.flags & 0x20) ? 0x80 : 0x40;
-		u64 tex0 = base_tex0 | ((u64)cbp << 37);
-		u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+		if (t.flags != last_flags)
+		{
+			last_flags = t.flags;
+			int cbp = clut0 + (t.flags & 15);
+			unsigned c = (t.flags & 0x10) ? 0 : 0x808080;
+			unsigned alpha = (t.flags & 0x20) ? 0x80 : 0x40;
+			tex0 = base_tex0 | ((u64)cbp << 37);
+			rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+		}
 		tile_emit(tex0, rgbaq, (u64)t.uv0, xyz(t.x0, t.y0, t.z), (u64)t.uv1, xyz(t.x1, t.y0 + t.dy, t.z));
 	}
 	run_close();
 }
+
+void S9xGSOBJEnd(void)
+{
+	if (!band_active || !in_obj)
+		return;
+	in_obj = false;
+	flush_obj_recs();
+}
+
+#ifdef _MIPS_ARCH_R5900
+/* Direct GS sprite batcher: replaces DrawOBJS's per-tile indirect function
+ * pointer calls (*DrawTile / *DrawClippedTile) and hoists single-window
+ * clipping, 4bpp atlas coordinates, and tile-cache pointers out of the loop. */
+bool8 S9xGSDrawOBJS(int D)
+{
+	if (!band_active)
+		return FALSE;
+
+	BG.InterlaceLine = S9xInterlaceField() ? 8 : 0;
+	GFX.Z1 = 2;
+	obj_count = 0;
+	in_obj = false;
+
+	const unsigned clip_count = GFX.Clip[4].Count;
+	if (clip_count == 0)
+		return TRUE;
+
+	const Atlas &a = atlas[1];
+	uint8 * __restrict__ const buf = BG.Buffer;
+	uint8 * __restrict__ const buffered = BG.Buffered;
+	uint8 * __restrict__ const valid = a.valid;
+	const uint32 tile_addr_base = BG.TileAddress;
+	const uint32 name_sel = BG.NameSelect;
+	const int xs = band_xscale;
+	const bool sub = screen_sub;
+	const bool en_math = BG.EnableMath;
+	const int sprite_limit = (Settings.MaxSpriteTilesPerLine == 128) ? 128 : 32;
+
+	auto push_obj_tile = [&](uint32 Tile, int x0_snes, int sp_px, int w, int y, int line, uint8 z, uint8 flags)
+		__attribute__((always_inline)) {
+		uint32 TileAddr = (tile_addr_base + ((Tile & 0x3ff) << 5) + ((Tile & 0x100) ? name_sel : 0)) & 0xffff;
+		uint32 n = TileAddr >> 5;
+		uint8 bf = buffered[n];
+		if (__builtin_expect(!bf, 0))
+		{
+			bf = S9xConvertTile4(&buf[n << 6], TileAddr, Tile & 0x3ff);
+			buffered[n] = bf;
+		}
+		if (bf == BLANK_TILE)
+			return;
+		if (__builtin_expect(!valid[n], 0))
+			tile_upload(a, n, &buf[n << 6]);
+
+		unsigned q = (n + (n >> 6) + 1) >> 6;
+		unsigned r = n - (q << 6) + q;
+		int tx = (int)(8 + (r << 3));
+		int ty = (int)(8 + (q << 3));
+		int u0, u1;
+		if (Tile & H_FLIP)
+		{
+			u0 = (tx + 7 - sp_px) * 16 + 8;
+			u1 = u0 - w * 16;
+		}
+		else
+		{
+			u0 = (tx + sp_px) * 16 + 8;
+			u1 = u0 + w * 16;
+		}
+		int v0 = (ty + line) * 16 + 8;
+		int v1 = v0 + 16;
+
+		ps2_gs_stats.tiles++;
+		if (obj_count < OBJ_MAX)
+		{
+			TileRec &t = obj_recs[obj_count++];
+			t.uv0 = (u32)GS_SET_UV(u0, v0);
+			t.uv1 = (u32)GS_SET_UV(u1, v1);
+			t.x0 = (int16)(x0_snes * xs);
+			t.x1 = (int16)((x0_snes + w) * xs);
+			t.y0 = (uint8)y;
+			t.dy = 1;
+			t.z = z;
+			t.flags = flags;
+		}
+	};
+
+	if (__builtin_expect(clip_count == 1, 1))
+	{
+		const int c_left = (int)GFX.Clip[4].Left[0];
+		const int c_right = (int)GFX.Clip[4].Right[0];
+		const int dm = GFX.Clip[4].DrawMode[0];
+		if (!dm || c_left >= c_right)
+			return TRUE;
+		const uint8 clip_flag = !(dm & 1) ? 0x10 : 0;
+		const bool clip_allows_math = en_math && (dm & 2) != 0;
+
+		for (uint32 Y = GFX.StartY; Y <= GFX.EndY; Y++)
+		{
+			int I = 0;
+			int tiles = GFX.OBJLines[Y].Tiles;
+			for (int S = GFX.OBJLines[Y].OBJ[I].Sprite; S >= 0 && I < sprite_limit; S = GFX.OBJLines[Y].OBJ[++I].Sprite)
+			{
+				tiles += GFX.OBJVisibleTiles[S];
+				if (tiles <= 0)
+					continue;
+
+				const uint8 pal = PPU.OBJ[S].Palette;
+				int BaseTile = (((GFX.OBJLines[Y].OBJ[I].Line << 1) + (PPU.OBJ[S].Name & 0xf0)) & 0xf0) |
+					       (PPU.OBJ[S].Name & 0x100) | (pal << 10);
+				int TileX = PPU.OBJ[S].Name & 0x0f;
+				int line = GFX.OBJLines[Y].OBJ[I].Line & 7;
+				int TileInc = 1;
+				if (PPU.OBJ[S].HFlip)
+				{
+					TileX = (TileX + (GFX.OBJWidths[S] >> 3) - 1) & 0x0f;
+					BaseTile |= H_FLIP;
+					TileInc = -1;
+				}
+				uint8 z = (uint8)(D + PPU.OBJ[S].Priority * 4);
+				uint8 flags = (uint8)((8u + (pal & 7u)) | clip_flag |
+						      ((sub || (clip_allows_math && (pal & 4))) ? 0x20 : 0));
+
+				int X = PPU.OBJ[S].HPos;
+				if (X == -256)
+					X = 256;
+				int X_end = PPU.OBJ[S].HPos + GFX.OBJWidths[S];
+				for (int t = tiles; X <= 256 && X < X_end; TileX = (TileX + TileInc) & 0x0f, X += 8)
+				{
+					if (X < -7 || --t < 0 || X == 256)
+						continue;
+					int x0 = X < c_left ? c_left : X;
+					int x1 = (X + 8) > c_right ? c_right : (X + 8);
+					if (x0 < x1)
+						push_obj_tile((uint32)(BaseTile | TileX), x0, x0 - X, x1 - x0, (int)Y, line, z, flags);
+				}
+			}
+		}
+	}
+	else
+	{
+		for (uint32 Y = GFX.StartY; Y <= GFX.EndY; Y++)
+		{
+			int I = 0;
+			int tiles = GFX.OBJLines[Y].Tiles;
+			for (int S = GFX.OBJLines[Y].OBJ[I].Sprite; S >= 0 && I < sprite_limit; S = GFX.OBJLines[Y].OBJ[++I].Sprite)
+			{
+				tiles += GFX.OBJVisibleTiles[S];
+				if (tiles <= 0)
+					continue;
+
+				const uint8 pal = PPU.OBJ[S].Palette;
+				int BaseTile = (((GFX.OBJLines[Y].OBJ[I].Line << 1) + (PPU.OBJ[S].Name & 0xf0)) & 0xf0) |
+					       (PPU.OBJ[S].Name & 0x100) | (pal << 10);
+				int TileX = PPU.OBJ[S].Name & 0x0f;
+				int line = GFX.OBJLines[Y].OBJ[I].Line & 7;
+				int TileInc = 1;
+				if (PPU.OBJ[S].HFlip)
+				{
+					TileX = (TileX + (GFX.OBJWidths[S] >> 3) - 1) & 0x0f;
+					BaseTile |= H_FLIP;
+					TileInc = -1;
+				}
+				uint8 z = (uint8)(D + PPU.OBJ[S].Priority * 4);
+				int DrawMode = 3;
+				uint8 flags = 0;
+				unsigned clip = 0;
+				int next_clip = -1000;
+				int X = PPU.OBJ[S].HPos;
+				if (X == -256)
+					X = 256;
+				int X_end = PPU.OBJ[S].HPos + GFX.OBJWidths[S];
+				for (int t = tiles; X <= 256 && X < X_end; TileX = (TileX + TileInc) & 0x0f, X += 8)
+				{
+					if (X < -7 || --t < 0 || X == 256)
+						continue;
+					for (int x = X; x < X + 8;)
+					{
+						if (x >= next_clip)
+						{
+							for (; clip < clip_count && (int)GFX.Clip[4].Left[clip] <= x; clip++)
+								;
+							if (clip == 0 || x >= (int)GFX.Clip[4].Right[clip - 1])
+							{
+								DrawMode = 0;
+								next_clip = (clip < clip_count) ? (int)GFX.Clip[4].Left[clip] : 1000;
+							}
+							else
+							{
+								DrawMode = GFX.Clip[4].DrawMode[clip - 1];
+								next_clip = (int)GFX.Clip[4].Right[clip - 1];
+								bool math = en_math && (pal & 4) && (DrawMode & 2);
+								flags = (uint8)((8u + (pal & 7u)) | (!(DrawMode & 1) ? 0x10 : 0) |
+										((sub || math) ? 0x20 : 0));
+							}
+						}
+						int w = (next_clip <= X + 8) ? (next_clip - x) : (X + 8 - x);
+						if (DrawMode)
+							push_obj_tile((uint32)(BaseTile | TileX), x, x - X, w, (int)Y, line, z, flags);
+						x += w;
+					}
+				}
+			}
+		}
+	}
+
+	flush_obj_recs();
+	return TRUE;
+}
+
+/* Direct GS background row batcher for standard/pseudo-hires Modes 0/1/3:
+ * eliminates 1,000+ indirect (DrawTile / DrawClippedTile) calls per frame
+ * and hoists ZTEST, RGBAQ, atlas metadata, and tile-size branches. */
+extern struct SLineData LineData[240];
+
+bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
+{
+	if (!band_active || PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
+		return FALSE;
+
+	BG.TileAddress = PPU.BG[bg].NameBase << 1;
+	const unsigned clip_count = GFX.Clip[bg].Count;
+	if (clip_count == 0)
+		return TRUE;
+
+	uint16 *SC0 = (uint16 *)&Memory.VRAM[PPU.BG[bg].SCBase << 1];
+	uint16 *SC1 = (PPU.BG[bg].SCSize & 1) ? SC0 + 1024 : SC0;
+	if (SC1 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC1 -= 0x8000;
+	uint16 *SC2 = (PPU.BG[bg].SCSize & 2) ? SC1 + 1024 : SC0;
+	if (SC2 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC2 -= 0x8000;
+	uint16 *SC3 = (PPU.BG[bg].SCSize & 1) ? SC2 + 1024 : SC2;
+	if (SC3 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC3 -= 0x8000;
+
+	const bool tile_h8 = (BG.TileSizeH == 8);
+	const bool tile_v16 = (BG.TileSizeV == 16);
+	const uint32 OffsetMask = tile_h8 ? 0x1ffu : 0x3ffu;
+	const int OffsetShift = tile_v16 ? 4 : 3;
+
+	const uint32 tile_shift = BG.TileShift;
+	const uint32 tile_addr_base = BG.TileAddress;
+	const Atlas &a = atlas[tile_shift - 4];
+	const u64 base_tex0 = a.tex0;
+	uint8 * __restrict__ const buf = BG.Buffer;
+	uint8 * __restrict__ const buffered = BG.Buffered;
+	uint8 * __restrict__ const valid = a.valid;
+	const int xs = band_xscale;
+	const unsigned pal_shift = BG.PaletteShift;
+	const unsigned pal_mask = BG.PaletteMask;
+	const unsigned start_pal = BG.StartPalette;
+	const bool dc_mode = BG.DirectColourMode;
+	const int clut0 = vram->clut[0] >> 6;
+	const int clut1 = vram->clut[1] >> 6;
+	const int clut20 = vram->clut[2] >> 6;
+	const int clut21 = vram->clut[3] >> 6;
+
+	set_ztest(ZTST_GREATER);
+
+	auto emit_bg_tile = [&](uint32 Tile, int x0_snes, int sp_px, int w, int y, int line, int dy, u64 rgbaq)
+		__attribute__((always_inline)) {
+		uint32 TileAddr = (tile_addr_base + ((Tile & 0x3ff) << tile_shift)) & 0xffff;
+		uint32 n = TileAddr >> tile_shift;
+		uint8 bf = buffered[n];
+		if (__builtin_expect(!bf, 0))
+		{
+			if (tile_shift == 5)
+				bf = S9xConvertTile4(&buf[n << 6], TileAddr, Tile & 0x3ff);
+			else if (tile_shift == 4)
+				bf = S9xConvertTile2(&buf[n << 6], TileAddr, Tile & 0x3ff);
+			else
+				bf = BG.ConvertTile(&buf[n << 6], TileAddr, Tile & 0x3ff);
+			buffered[n] = bf;
+		}
+		if (bf == BLANK_TILE)
+			return;
+		if (__builtin_expect(!valid[n], 0))
+			tile_upload(a, n, &buf[n << 6]);
+
+		int tx, ty;
+		tile_xy(a, n, tx, ty);
+		int u0, u1, v0, v1;
+		if (Tile & H_FLIP)
+		{
+			u0 = (tx + 7 - sp_px) * 16 + 8;
+			u1 = u0 - w * 16;
+		}
+		else
+		{
+			u0 = (tx + sp_px) * 16 + 8;
+			u1 = u0 + w * 16;
+		}
+		if (Tile & V_FLIP)
+		{
+			v0 = (ty + 7 - line) * 16 + 8;
+			v1 = v0 - dy * 16;
+		}
+		else
+		{
+			v0 = (ty + line) * 16 + 8;
+			v1 = v0 + dy * 16;
+		}
+
+		int cbp;
+		if (tile_shift == 5)
+		{
+			unsigned base = ((Tile >> pal_shift) & pal_mask) + start_pal;
+			cbp = clut0 + ((base >> 4) & 15);
+		}
+		else if (tile_shift == 4)
+		{
+			unsigned base = ((Tile >> pal_shift) & pal_mask) + start_pal;
+			cbp = ((base & 0x40) ? clut21 : clut20) + ((base >> 2) & 15);
+		}
+		else
+		{
+			cbp = dc_mode ? (vram->clut_dc[(Tile >> 10) & 7] >> 6) : clut1;
+		}
+
+		u64 tex0 = base_tex0 | ((u64)cbp << 37);
+		unsigned z = (Tile & 0x2000) ? Zh : Zl;
+		ps2_gs_stats.tiles++;
+		tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x0_snes * xs, y, z), GS_SET_UV(u1, v1),
+			  xyz((x0_snes + w) * xs, y + dy, z));
+	};
+
+	#define GS_TILE_PLUS(t, x) (((t) & 0xfc00u) | (((t) + (x)) & 0x3ffu))
+
+	for (unsigned clip = 0; clip < clip_count; clip++)
+	{
+		GFX.ClipColors = !(GFX.Clip[bg].DrawMode[clip] & 1);
+		bool math = BG.EnableMath && (GFX.Clip[bg].DrawMode[clip] & 2);
+		unsigned rgb = GFX.ClipColors ? 0 : 0x808080;
+		unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+		const u64 rgbaq = (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+
+		uint32 Lines;
+		for (uint32 Y = GFX.StartY; Y <= GFX.EndY; Y += Lines)
+		{
+			uint32 VOffset = LineData[Y].BG[bg].VOffset;
+			uint32 HOffset = LineData[Y].BG[bg].HOffset;
+			int line = (int)((Y + VOffset) & 7);
+
+			for (Lines = 1; Lines < GFX.LinesPerTile - (uint32)line; Lines++)
+			{
+				if ((VOffset != LineData[Y + Lines].BG[bg].VOffset) ||
+				    (HOffset != LineData[Y + Lines].BG[bg].HOffset))
+					break;
+			}
+			if (Y + Lines > GFX.EndY)
+				Lines = GFX.EndY - Y + 1;
+
+			uint32 t1 = ((VOffset + Y) & 8) ? 16 : 0;
+			uint32 t2 = t1 ^ 16;
+			uint32 TilemapRow = (VOffset + Y) >> OffsetShift;
+			BG.InterlaceLine = ((VOffset + Y) & 1) << 3;
+
+			uint16 *b1 = (TilemapRow & 0x20) ? SC2 : SC0;
+			uint16 *b2 = (TilemapRow & 0x20) ? SC3 : SC1;
+			b1 += (TilemapRow & 0x1f) << 5;
+			b2 += (TilemapRow & 0x1f) << 5;
+
+			uint32 Left = GFX.Clip[bg].Left[clip];
+			uint32 Right = GFX.Clip[bg].Right[clip];
+			uint32 Width = Right - Left;
+			if (!Width)
+				continue;
+
+			uint32 HPos = (HOffset + Left) & OffsetMask;
+			uint32 HTile = HPos >> 3;
+			int cur_x = (int)Left;
+			uint16 *t;
+
+			if (tile_h8)
+			{
+				t = (HTile > 31) ? (b2 + (HTile & 0x1f)) : (b1 + HTile);
+				if (HPos & 7)
+				{
+					uint32 l = HPos & 7;
+					uint32 w = 8 - l;
+					if (w > Width)
+						w = Width;
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					emit_bg_tile(Tile, cur_x, (int)l, (int)w, (int)Y, line, (int)Lines, rgbaq);
+					t++;
+					if (HTile == 31)
+						t = b2;
+					else if (HTile == 63)
+						t = b1;
+					HTile++;
+					cur_x += (int)w;
+					Width -= w;
+				}
+				while (Width >= 8)
+				{
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					emit_bg_tile(Tile, cur_x, 0, 8, (int)Y, line, (int)Lines, rgbaq);
+					t++;
+					if (HTile == 31)
+						t = b2;
+					else if (HTile == 63)
+						t = b1;
+					HTile++;
+					cur_x += 8;
+					Width -= 8;
+				}
+				if (Width)
+				{
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					emit_bg_tile(Tile, cur_x, 0, (int)Width, (int)Y, line, (int)Lines, rgbaq);
+				}
+			}
+			else
+			{
+				t = (HTile > 63) ? (b2 + ((HTile >> 1) & 0x1f)) : (b1 + (HTile >> 1));
+				if (HPos & 7)
+				{
+					uint32 l = HPos & 7;
+					uint32 w = 8 - l;
+					if (w > Width)
+						w = Width;
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					Tile = GS_TILE_PLUS(Tile, (Tile & H_FLIP) ? (1u - (HTile & 1u)) : (HTile & 1u));
+					emit_bg_tile(Tile, cur_x, (int)l, (int)w, (int)Y, line, (int)Lines, rgbaq);
+					t += HTile & 1;
+					if (HTile == 63)
+						t = b2;
+					else if (HTile == 127)
+						t = b1;
+					HTile++;
+					cur_x += (int)w;
+					Width -= w;
+				}
+				while (Width >= 8)
+				{
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					Tile = GS_TILE_PLUS(Tile, (Tile & H_FLIP) ? (1u - (HTile & 1u)) : (HTile & 1u));
+					emit_bg_tile(Tile, cur_x, 0, 8, (int)Y, line, (int)Lines, rgbaq);
+					t += HTile & 1;
+					if (HTile == 63)
+						t = b2;
+					else if (HTile == 127)
+						t = b1;
+					HTile++;
+					cur_x += 8;
+					Width -= 8;
+				}
+				if (Width)
+				{
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					Tile = GS_TILE_PLUS(Tile, (Tile & H_FLIP) ? (1u - (HTile & 1u)) : (HTile & 1u));
+					emit_bg_tile(Tile, cur_x, 0, (int)Width, (int)Y, line, (int)Lines, rgbaq);
+				}
+			}
+		}
+	}
+
+	#undef GS_TILE_PLUS
+	return TRUE;
+}
+#endif
 
 static inline int tile_cbp(uint32 Tile)
 {
@@ -1339,30 +1815,117 @@ static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t
 }
 
 #ifdef _MIPS_ARCH_R5900
-/* VU0 Macro (COP2) 4-wide int->float + 2^-19 scale for Mode 7 scanline STs:
- * converts all four (2*coord + 1) integers in parallel via vitof0.xyzw +
- * vmulx.xyzw and bursts four 128-bit quadwords straight into UCAB. */
+/* Load VU0 Macro (COP2) scale constants once per Mode 7 pass:
+ *   $vf1.x    = 2^-19 (0.5f / (1024 * 256)) for 1024x1024 map STs
+ *   $vf2.xyzw = [2^-18, 2^-17, 2^-18, 2^-17] for 512x256 char-0 repeat STs */
+static inline void m7_vu0_load_scales(void)
+{
+	u32 s_map = 0x36000000u;
+	u64 s_ch0 = 0x3700000036800000ULL;
+	__asm__ __volatile__(
+		"qmtc2  %0, $vf1\n\t"
+		"pcpyld $8, %1, %1\n\t"
+		"qmtc2  $8, $vf2\n\t"
+		:
+		: "r"(s_map), "r"(s_ch0)
+		: "$8");
+}
+
+static inline void m7_open_run(void)
+{
+	if (!run_tag)
+	{
+		need(1 + M7_QW * 16);
+		run_tag = sp;
+		run_nreg = M7_REGS;
+		sp[1] = (u64)GIF_REG_ST | ((u64)GIF_REG_XYZ3 << 4) | ((u64)GIF_REG_ST << 8) | ((u64)GIF_REG_XYZ3 << 12) |
+			((u64)GIF_REG_ST << 16) | ((u64)GIF_REG_XYZ2 << 20) | ((u64)GIF_REG_ST << 24) |
+			((u64)GIF_REG_XYZ2 << 28);
+		sp += 2;
+		run_count = 0;
+	}
+}
+
+/* Kick VU0 COP2 int->float + scale first, compute all four 64-bit XYZ words
+ * on the EE integer ALU during the 8-cycle COP2 pipeline latency, then read
+ * back $vf4 without stalling and write four 128-bit quadwords to UCAB. */
 static inline void m7_strip_vu0(int x0, int x1, int y, unsigned z, int sx0, int ty0, int sx1, int ty1)
 {
+	m7_open_run();
 	u64 st0, st1;
-	u32 scale_bits = 0x36000000u; /* 2^-19 = 0.5f / M7_LIMIT */
+	u64 xyz00, xyz10, xyz01, xyz11;
 	__asm__ __volatile__(
-		"pextlw      $8,  %3,  %2\n\t"
-		"pextlw      $9,  %5,  %4\n\t"
+		"pextlw      $8,  %2,  %1\n\t"
+		"pextlw      $9,  %4,  %3\n\t"
 		"pcpyld      $8,  $9,  $8\n\t"
-		"qmtc2       %6,  $vf1\n\t"
 		"qmtc2       $8,  $vf4\n\t"
 		"vitof0.xyzw $vf4, $vf4\n\t"
 		"vmulx.xyzw  $vf4, $vf4, $vf1\n\t"
+		: "+r"(x0)
+		: "r"(sx0), "r"(ty0), "r"(sx1), "r"(ty1)
+		: "$8", "$9");
+	xyz00 = xyz(x0, y, z);
+	xyz10 = xyz(x1, y, z);
+	xyz01 = xyz(x0, y + 1, z);
+	xyz11 = xyz(x1, y + 1, z);
+	__asm__ __volatile__(
 		"qmfc2.i     $8,  $vf4\n\t"
 		"daddu       %0,  $8,  $0\n\t"
 		"pcpyud      %1,  $8,  $8\n\t"
 		: "=&r"(st0), "=&r"(st1)
-		: "r"(sx0), "r"(ty0), "r"(sx1), "r"(ty1), "r"(scale_bits)
+		: "r"(xyz00), "r"(xyz10), "r"(xyz01), "r"(xyz11)
+		: "$8");
+	sq_pair(sp + 0, st0, xyz00);
+	sq_pair(sp + 2, st1, xyz10);
+	sq_pair(sp + 4, st0, xyz01);
+	sq_pair(sp + 6, st1, xyz11);
+	sp += M7_REGS;
+	if (++run_count == 0x7FFF || sp > send_limit)
+		run_close();
+}
+
+static inline void m7_strip_vu0_char0(int x0, int x1, int y, unsigned z, int sx0, int ty0, int sx1, int ty1)
+{
+	m7_open_run();
+	u64 st0, st1;
+	u64 xyz00, xyz10, xyz01, xyz11;
+	__asm__ __volatile__(
+		"pextlw      $8,  %2,  %1\n\t"
+		"pextlw      $9,  %4,  %3\n\t"
+		"pcpyld      $8,  $9,  $8\n\t"
+		"qmtc2       $8,  $vf4\n\t"
+		"vitof0.xyzw $vf4, $vf4\n\t"
+		"vmul.xyzw   $vf4, $vf4, $vf2\n\t"
+		: "+r"(x0)
+		: "r"(sx0), "r"(ty0), "r"(sx1), "r"(ty1)
 		: "$8", "$9");
-	m7_strip_st64(x0, x1, y, z, st0, st1);
+	xyz00 = xyz(x0, y, z);
+	xyz10 = xyz(x1, y, z);
+	xyz01 = xyz(x0, y + 1, z);
+	xyz11 = xyz(x1, y + 1, z);
+	__asm__ __volatile__(
+		"qmfc2.i     $8,  $vf4\n\t"
+		"daddu       %0,  $8,  $0\n\t"
+		"pcpyud      %1,  $8,  $8\n\t"
+		: "=&r"(st0), "=&r"(st1)
+		: "r"(xyz00), "r"(xyz10), "r"(xyz01), "r"(xyz11)
+		: "$8");
+	sq_pair(sp + 0, st0, xyz00);
+	sq_pair(sp + 2, st1, xyz10);
+	sq_pair(sp + 4, st0, xyz01);
+	sq_pair(sp + 6, st1, xyz11);
+	sp += M7_REGS;
+	if (++run_count == 0x7FFF || sp > send_limit)
+		run_close();
 }
 #endif
+
+struct M7OutStrip
+{
+	int16 x0, x1, y, pad;
+	int sx0, ty0, sx1, ty1;
+};
+static M7OutStrip m7_out_strips[480];
 
 static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math, int cbp)
 {
@@ -1375,6 +1938,11 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 	const int repeat = PPU.Mode7Repeat;
 	const int n = (int)(Right - Left);
 	const int xs = band_xscale;
+	int n_out = 0;
+
+#ifdef _MIPS_ARCH_R5900
+	m7_vu0_load_scales();
+#endif
 
 	/* Map texture; coordinates wrap (they are kept inside the map by hand
 	 * in the other repeat modes). Q = 1. Set PRIM once for all strips. */
@@ -1385,7 +1953,6 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 	AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
 	AD(p, (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32), GS_REG_RGBAQ);
 	AD(p, GS_SET_PRIM(4, 0, 1, 0, 0, 0, 0, 0, 0), GS_REG_PRIM); /* triangle strip, textured, ST */
-	bool on_map_texture = true;
 
 	struct SLineMatrixData *l = &LineMatrixData[GFX.StartY];
 	for (uint32 Line = GFX.StartY; Line <= GFX.EndY; Line++, l++)
@@ -1457,14 +2024,6 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 		m7_inside(Y0, cc, n, i0, i1);
 		if (i1 > i0)
 		{
-			if (!on_map_texture)
-			{
-				p = ad(2);
-				AD(p, GS_SET_TEX0(vram->m7 >> 6, 1024 / 64, GS_PSM_8, 10, 10, 1, 0, cbp, GS_PSM_16, 0, 0, 1),
-				   GS_REG_TEX0);
-				AD(p, GS_SET_CLAMP(0, 0, 0, 0, 0, 0), GS_REG_CLAMP);
-				on_map_texture = true;
-			}
 #ifdef _MIPS_ARCH_R5900
 			m7_strip_vu0(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z,
 				     ((X0 + aa * i0) << 1) + 1, ((Y0 + cc * i0) << 1) + 1,
@@ -1475,17 +2034,10 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 		}
 		if (repeat == 3 && (i0 > 0 || i1 < n))
 		{
-			/* Outside the map: character 0, repeating. An 8x8 corner of
-			 * the 8bpp atlas (512x256) with region repeat; coordinates
-			 * reduced to one character first. */
-			if (on_map_texture)
-			{
-				p = ad(2);
-				AD(p, GS_SET_TEX0(vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 1, 0, cbp, GS_PSM_16, 0, 0, 1),
-				   GS_REG_TEX0);
-				AD(p, GS_SET_CLAMP(3, 3, 7, 0, 7, 0), GS_REG_CLAMP);
-				on_map_texture = false;
-			}
+			/* Defer disjoint outside-map character-0 strips so all
+			 * 224 inside-map scanlines emit as one continuous REGLIST
+			 * and all outside-map strips emit as one second REGLIST
+			 * (eliminating up to 446 TEX0/CLAMP state switches/frame). */
 			for (int part = 0; part < 2; part++)
 			{
 				int a = part ? i1 : 0, b = part ? n : i0;
@@ -1496,14 +2048,42 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 				int xa = X0 + aa * a, ya = Y0 + cc * a;
 				int xmin = aa < 0 ? xa + aa * (b - a) : xa, ymin = cc < 0 ? ya + cc * (b - a) : ya;
 				int xb = (xmin >> 11) << 11, yb = (ymin >> 11) << 11; /* whole characters */
-				m7_strip(((int)Left + a) * xs, ((int)Left + b) * xs, (int)Line, z,
-					 ((float)(xa - xb) + 0.5f) / (512.0f * 256.0f), ((float)(ya - yb) + 0.5f) / (256.0f * 256.0f),
-					 ((float)(xa + aa * (b - a) - xb) + 0.5f) / (512.0f * 256.0f),
-					 ((float)(ya + cc * (b - a) - yb) + 0.5f) / (256.0f * 256.0f));
+				if (n_out < 480)
+				{
+					M7OutStrip &os = m7_out_strips[n_out++];
+					os.x0 = (int16)(((int)Left + a) * xs);
+					os.x1 = (int16)(((int)Left + b) * xs);
+					os.y = (int16)Line;
+					os.sx0 = ((xa - xb) << 1) + 1;
+					os.ty0 = ((ya - yb) << 1) + 1;
+					os.sx1 = ((xa + aa * (b - a) - xb) << 1) + 1;
+					os.ty1 = ((ya + cc * (b - a) - yb) << 1) + 1;
+				}
 			}
 		}
 		#undef M7_S
 		#undef M7_T
+	}
+
+	if (n_out > 0)
+	{
+		p = ad(2);
+		AD(p, GS_SET_TEX0(vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 1, 0, cbp, GS_PSM_16, 0, 0, 1),
+		   GS_REG_TEX0);
+		AD(p, GS_SET_CLAMP(3, 3, 7, 0, 7, 0), GS_REG_CLAMP);
+		for (int i = 0; i < n_out; i++)
+		{
+			const M7OutStrip &os = m7_out_strips[i];
+#ifdef _MIPS_ARCH_R5900
+			m7_strip_vu0_char0(os.x0, os.x1, os.y, z, os.sx0, os.ty0, os.sx1, os.ty1);
+#else
+			m7_strip(os.x0, os.x1, os.y, z,
+				 (float)os.sx0 * (0.5f / (512.0f * 256.0f)),
+				 (float)os.ty0 * (0.5f / (256.0f * 256.0f)),
+				 (float)os.sx1 * (0.5f / (512.0f * 256.0f)),
+				 (float)os.ty1 * (0.5f / (256.0f * 256.0f)));
+#endif
+		}
 	}
 
 	/* Back to what the tile sprites expect. */

@@ -187,6 +187,31 @@ void S9xUpdateIRQPositions (bool initial)
 
 void S9xFixColourBrightness (void)
 {
+#ifdef _EE
+	uint8 *xb = mul_brightness[PPU.Brightness];
+	IPPU.XB = xb;
+	const uint8 cap = xb[0x1f];
+
+	for (int i = 0; i < 64; i++)
+		brightness_cap[i] = (uint8) (i > cap ? cap : i);
+
+	const uint16 *cg = PPU.CGDATA;
+	uint32 *red = IPPU.Red;
+	uint32 *green = IPPU.Green;
+	uint32 *blue = IPPU.Blue;
+	uint16 *sc = IPPU.ScreenColors;
+	for (int i = 0; i < 256; i++)
+	{
+		uint16 c = cg[i];
+		uint32 r = xb[c & 0x1f];
+		uint32 g = xb[(c >> 5) & 0x1f];
+		uint32 b = xb[(c >> 10) & 0x1f];
+		red[i] = r;
+		green[i] = g;
+		blue[i] = b;
+		sc[i] = BUILD_PIXEL(r, g, b);
+	}
+#else
 	IPPU.XB = mul_brightness[PPU.Brightness];
 
 	for (int i = 0; i < 64; i++)
@@ -204,6 +229,7 @@ void S9xFixColourBrightness (void)
 		IPPU.Blue[i]  = IPPU.XB[(PPU.CGDATA[i] >> 10) & 0x1f];
 		IPPU.ScreenColors[i] = BUILD_PIXEL(IPPU.Red[i], IPPU.Green[i], IPPU.Blue[i]);
 	}
+#endif
 }
 
 void S9xSetPPU (uint8 Byte, uint16 Address)
@@ -903,6 +929,14 @@ void S9xSetPPU (uint8 Byte, uint16 Address)
 						else
 							IPPU.RenderedScreenHeight = PPU.ScreenHeight;
 					}
+				#if defined(_EE) && !defined(DEBUGGER)
+					if (PPU.HDMA && CPU.V_Counter <= PPU.ScreenHeight &&
+					    CPU.WhichEvent == HC_HCOUNTER_MAX_EVENT && CPU.Cycles < Timings.HDMAStart)
+					{
+						CPU.WhichEvent = HC_HDMA_START_EVENT;
+						CPU.NextEvent  = Timings.HDMAStart;
+					}
+				#endif
 
 					if ((Memory.FillRAM[0x2133] ^ Byte) & 3)
 					{
@@ -1561,6 +1595,14 @@ void S9xSetCPU (uint8 Byte, uint16 Address)
 				Memory.FillRAM[0x420c] = Byte;
 				// Yoshi's Island, Genjyu Ryodan, Mortal Kombat, Tales of Phantasia
 				PPU.HDMA = Byte & ~PPU.HDMAEnded;
+			#if defined(_EE) && !defined(DEBUGGER)
+				if (PPU.HDMA && CPU.V_Counter <= PPU.ScreenHeight &&
+				    CPU.WhichEvent == HC_HCOUNTER_MAX_EVENT && CPU.Cycles < Timings.HDMAStart)
+				{
+					CPU.WhichEvent = HC_HDMA_START_EVENT;
+					CPU.NextEvent  = Timings.HDMAStart;
+				}
+			#endif
 			#ifdef DEBUGGER
 				missing.hdma_this_frame |= Byte;
 				missing.hdma_channels |= Byte;
@@ -1581,6 +1623,10 @@ void S9xSetCPU (uint8 Byte, uint16 Address)
 						CPU.FastROMSpeed = SLOW_ONE_CYCLE;
 					// we might currently be in FastROMSpeed region, S9xSetPCBase will update CPU.MemSpeed
 					S9xSetPCBase(Registers.PBPC);
+				#ifdef _MIPS_ARCH_R5900
+					extern void ps2_jit_reset(void);
+					ps2_jit_reset();
+				#endif
 				}
 
 				break;

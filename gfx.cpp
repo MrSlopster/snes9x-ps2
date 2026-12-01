@@ -157,6 +157,33 @@ static void EEClearZBuffers (void)
 }
 #endif
 
+#ifdef _EE
+static int s_dc_built_brightness = -1;
+
+void S9xEnsureDirectColourMaps (void)
+{
+	if (s_dc_built_brightness == (int) PPU.Brightness)
+		return;
+	uint8 *xb = mul_brightness[PPU.Brightness];
+	IPPU.XB = xb;
+	for (uint32 p = 0; p < 8; p++)
+	{
+		uint16 *dst = DirectColourMaps[p];
+		const uint32 pr = (p & 1) << 1;
+		const uint32 pg = p & 2;
+		const uint32 pb = p & 4;
+		for (uint32 c = 0; c < 256; c++)
+			dst[c] = BUILD_PIXEL(xb[((c & 7) << 2) | pr], xb[((c & 0x38) >> 1) | pg], xb[((c & 0xc0) >> 3) | pb]);
+	}
+	s_dc_built_brightness = (int) PPU.Brightness;
+}
+
+void S9xBuildDirectColourMaps (void)
+{
+	IPPU.XB = mul_brightness[PPU.Brightness];
+	s_dc_built_brightness = -1;
+}
+#else
 void S9xBuildDirectColourMaps (void)
 {
 	IPPU.XB = mul_brightness[PPU.Brightness];
@@ -165,6 +192,7 @@ void S9xBuildDirectColourMaps (void)
 		for (uint32 c = 0; c < 256; c++)
 			DirectColourMaps[p][c] = BUILD_PIXEL(IPPU.XB[((c & 7) << 2) | ((p & 1) << 1)], IPPU.XB[((c & 0x38) >> 1) | (p & 2)], IPPU.XB[((c & 0xc0) >> 3) | (p & 4)]);
 }
+#endif
 
 void S9xStartScreenRefresh (void)
 {
@@ -303,10 +331,17 @@ void RenderLine (uint8 C)
 
 		if (PPU.BGMode == 7)
 		{
+#ifdef _EE
+			if (!PPU.M7HOFSLatched)  { PPU.M7HOFSLatch  = PPU.M7HOFS;  PPU.M7HOFSLatched  = true; }
+			if (!PPU.M7VOFSLatched)  { PPU.M7VOFSLatch  = PPU.M7VOFS;  PPU.M7VOFSLatched  = true; }
+			if (!PPU.CentreXLatched) { PPU.CentreXLatch = PPU.CentreX; PPU.CentreXLatched = true; }
+			if (!PPU.CentreYLatched) { PPU.CentreYLatch = PPU.CentreY; PPU.CentreYLatched = true; }
+#else
 			S9xPPULatchM7(PPU.M7HOFSLatch, PPU.M7HOFS, PPU.M7HOFSLatched);
 			S9xPPULatchM7(PPU.M7VOFSLatch, PPU.M7VOFS, PPU.M7VOFSLatched);
 			S9xPPULatchM7(PPU.CentreXLatch, PPU.CentreX, PPU.CentreXLatched);
 			S9xPPULatchM7(PPU.CentreYLatch, PPU.CentreY, PPU.CentreYLatched);
+#endif
 
 			struct SLineMatrixData *p = &LineMatrixData[C];
 			p->MatrixA = PPU.MatrixA;
@@ -376,12 +411,19 @@ static inline void RenderScreen (bool8 sub)
 		S9xSelectTileRenderers(PPU.BGMode, sub, TRUE);
 #ifdef _EE
 		S9xGSSelectRenderers();
-		S9xGSOBJBegin();
 #endif
-		DrawOBJS(D + 4);
+#ifdef _MIPS_ARCH_R5900
+		if (!S9xGSDrawOBJS(D + 4))
+#endif
+		{
 #ifdef _EE
-		S9xGSOBJEnd();
+			S9xGSOBJBegin();
 #endif
+			DrawOBJS(D + 4);
+#ifdef _EE
+			S9xGSOBJEnd();
+#endif
+		}
 	}
 
 	BG.NameSelect = 0;
@@ -534,6 +576,8 @@ void S9xUpdateScreen (void)
 			GFX.FixedColour = BUILD_PIXEL(IPPU.XB[PPU.FixedColourRed], IPPU.XB[PPU.FixedColourGreen], IPPU.XB[PPU.FixedColourBlue]);
 
 #ifdef _EE
+		if ((Memory.FillRAM[0x2130] & 1) && (PPU.BGMode == 3 || PPU.BGMode == 4 || PPU.BGMode == 7))
+			S9xEnsureDirectColourMaps();
 		/* GS renderer: a band it can draw goes to the GS (in compare
 		 * mode after the software renderer has drawn it too); any other
 		 * band is drawn here as usual and uploaded at the end of the
@@ -918,6 +962,10 @@ static void DrawOBJS (int D)
 
 static void DrawBackground (int bg, uint8 Zh, uint8 Zl)
 {
+#ifdef _MIPS_ARCH_R5900
+	if (S9xGSDrawBackground(bg, Zh, Zl))
+		return;
+#endif
 	BG.TileAddress = PPU.BG[bg].NameBase << 1;
 
 	uint32	Tile;

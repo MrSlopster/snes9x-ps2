@@ -575,20 +575,8 @@ struct JitCtx
 		e.li16(R_A0, target_pc);
 	}
 
-	/* Emit direct-linked intra-bank jump to constant target_pc with explicit key_hi. */
-	void emit_direct_link_with_key(uint16 target_pc, uint32 kh)
+	void emit_direct_link_core(uint16 target_pc, uint32 kh)
 	{
-		uint32 target_pbpc = shifted_pb | target_pc;
-		bool target_compilable = jit_block_compilable((target_pbpc & 0xFFFFFFu) >> MEMMAP_SHIFT);
-		bool target_fast = ((target_pbpc & 0x800000u) != 0) && ((target_pbpc & 0x408000u) != 0) &&
-				   (CPU.FastROMSpeed == ONE_CYCLE);
-		if (!target_compilable || target_fast != fast_rom)
-		{
-			e.j((const void *)ps2_jit_exit_pcw);
-			e.li16(R_A0, target_pc);
-			return;
-		}
-
 		uint32 target_tag = kh | target_pc;
 		if (target_tag == entry_tag)
 		{
@@ -634,6 +622,28 @@ struct JitCtx
 		e.nop();
 	}
 
+	/* Emit direct-linked intra-bank jump to constant target_pc with explicit key_hi. */
+	void emit_direct_link_with_key(uint16 target_pc, uint32 kh)
+	{
+		uint32 target_pbpc = shifted_pb | target_pc;
+		bool target_compilable = jit_block_compilable((target_pbpc & 0xFFFFFFu) >> MEMMAP_SHIFT);
+		bool target_fast = ((target_pbpc & 0x800000u) != 0) && ((target_pbpc & 0x408000u) != 0) &&
+				   (CPU.FastROMSpeed == ONE_CYCLE);
+		if (!target_compilable)
+		{
+			e.j((const void *)ps2_jit_exit_pcw);
+			e.li16(R_A0, target_pc);
+			return;
+		}
+		if (target_fast != fast_rom)
+		{
+			kh = (kh & ~0x04000000u) | (target_fast ? 0x04000000u : 0u);
+			e.lui(R_T0, (int)(kh >> 16));
+			e.sw(R_T0, SPR_KEY_HI, R_S6);
+		}
+		emit_direct_link_core(target_pc, kh);
+	}
+
 	/* Emit chain to constant PCw within same bank. */
 	inline void emit_chain(uint16 target_pc)
 	{
@@ -642,7 +652,7 @@ struct JitCtx
 		emit_direct_link_with_key(target_pc, cur_key_hi());
 	}
 
-	/* Emit cross-bank chain to constant 24-bit PBPC (direct-links if same bank!). */
+	/* Emit cross-bank chain to constant 24-bit PBPC with direct J-type block linking! */
 	inline void emit_chain_long(uint32 target_pbpc)
 	{
 		if ((target_pbpc & 0xFF0000u) == shifted_pb)
@@ -650,11 +660,35 @@ struct JitCtx
 			emit_chain((uint16)(target_pbpc & 0xFFFFu));
 			return;
 		}
-		flush_key();
+		uint32 new_pb = (target_pbpc >> 16) & 0xFFu;
+		uint32 new_shifted_pb = new_pb << 16;
+		uint16 target_pc = (uint16)(target_pbpc & 0xFFFFu);
+		bool target_compilable = jit_block_compilable((target_pbpc & 0xFFFFFFu) >> MEMMAP_SHIFT);
+		bool target_fast = ((target_pbpc & 0x800000u) != 0) && ((target_pbpc & 0x408000u) != 0) &&
+				   (CPU.FastROMSpeed == ONE_CYCLE);
+		uint32 new_kh = (cur_key_hi() & 0xBB000000u) | (target_fast ? 0x04000000u : 0u) | new_shifted_pb;
 		flush_cyc();
-		e.li32(R_A0, target_pbpc & 0xFFFFFFu);
-		e.j((const void *)ps2_jit_chain_long);
-		e.nop();
+		if (new_pb)
+		{
+			e.li16(R_T0, new_pb);
+			e.sb(R_T0, SPR_REG(PC) + 2, R_S6);
+			e.lui(R_T0, (int)new_pb);
+			e.sw(R_T0, SPR_ICPU(ShiftedPB), R_S6);
+		}
+		else
+		{
+			e.sb(R_ZERO, SPR_REG(PC) + 2, R_S6);
+			e.sw(R_ZERO, SPR_ICPU(ShiftedPB), R_S6);
+		}
+		if (!target_compilable)
+		{
+			e.j((const void *)ps2_jit_exit_pcw);
+			e.li16(R_A0, target_pc);
+			return;
+		}
+		e.lui(R_T0, (int)(new_kh >> 16));
+		e.sw(R_T0, SPR_KEY_HI, R_S6);
+		emit_direct_link_core(target_pc, new_kh);
 	}
 
 	/* Emit bail to S9xMainLoop at insn_pc inside a cold branch WITHOUT

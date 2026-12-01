@@ -221,6 +221,10 @@ void S9xGSScreen (bool8 sub);   /* a screen of the band starts */
 void S9xGSSelectRenderers (void);
 void S9xGSOBJBegin (void);
 void S9xGSOBJEnd (void);
+#ifdef _MIPS_ARCH_R5900
+bool8 S9xGSDrawOBJS (int D);
+bool8 S9xGSDrawBackground (int bg, uint8 Zh, uint8 Zl);
+#endif
 extern uint8 S9xGSTileValid2[4096], S9xGSTileValid4[2048], S9xGSTileValid8[1024];
 /* Mode 7 reads the first 32 KB of VRAM as words: low byte = map cell
  * (128 x 128), high byte = character data (256 characters of 64 bytes).
@@ -256,6 +260,9 @@ void S9xGSMode7 (uint32 Left, uint32 Right, int D, bool8 math);
 void S9xStartScreenRefresh (void);
 void S9xEndScreenRefresh (void);
 void S9xBuildDirectColourMaps (void);
+#ifdef _EE
+void S9xEnsureDirectColourMaps (void);
+#endif
 void RenderLine (uint8);
 void S9xComputeClipWindows (void);
 void S9xDisplayChar (uint16 *, uint8);

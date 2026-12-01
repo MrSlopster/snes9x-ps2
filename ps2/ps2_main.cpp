@@ -102,14 +102,27 @@ static void ps2_samples_available(void *)
 	audsrv_driver.write_samples((int16_t *)sound_buffer, samples);
 }
 
+static void null_sink_reset(unsigned) {}
+static void null_sink_key_on(unsigned, int, unsigned, unsigned) {}
+static void null_sink_key_off(unsigned, int) {}
+static const S9xFastSoundSink null_fast_sink = {
+	null_sink_reset, null_sink_key_on, null_sink_key_off, NULL, NULL, NULL
+};
+
 /* Start or resume the sound path the settings ask for. Fast mode needs
  * our IOP module and an initialised SPU2 (the audsrv device); without
- * them it falls back to the accurate path. */
+ * them it falls back to the accurate path. When sound is completely off,
+ * attach a null fast-sound sink so the DSP runs fast_run instead of the
+ * full software sample synthesis path. */
 static void ps2_sound_resume(void)
 {
 	bool fast = ps2_cfg.sound == PS2_SOUND_FAST && ps2_sound_ok && ps2_spu_available();
 	ps2_spu_enable(fast);
 	fast = ps2_spu_enabled();
+	if (!fast && ps2_cfg.sound == PS2_SOUND_OFF)
+		S9xAPUSetFastSound(&null_fast_sink);
+	else if (!fast)
+		S9xAPUSetFastSound(NULL);
 	S9xSetSoundMute((fast || ps2_cfg.sound == PS2_SOUND_OFF) ? TRUE : FALSE);
 
 	char line[160];
