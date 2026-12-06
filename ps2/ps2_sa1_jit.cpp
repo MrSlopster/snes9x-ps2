@@ -339,6 +339,7 @@ struct Sa1Ctx
 	bool x8;
 	bool dl_nz;
 	bool dec;
+	bool d_zero;
 	uint16_t start_pc;
 	uint16_t pc;
 	uint32_t *body_top;
@@ -1007,6 +1008,7 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 	c.x8 = ((tag_hi >> 25) & 1u) != 0;
 	c.dl_nz = ((tag_hi >> 26) & 1u) != 0;
 	c.dec = ((tag_hi >> 27) & 1u) != 0;
+	c.d_zero = ((tag_hi >> 28) & 1u) != 0;
 	c.start_pc = start_pc;
 	c.pc = start_pc;
 
@@ -1017,6 +1019,7 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 
 	int insns = 0;
 	bool ended = false;
+	bool stop_after = false;
 
 	while (!c.e.overflow && insns < SA1_MAX_INSNS && c.num_stubs < 14)
 	{
@@ -1114,28 +1117,103 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			}
 			else if (is_sta)
 			{
-				int wrap; bool iram; uint16_t npc;
-				c.emit_addr(am, true, wrap, iram, npc);
-				if (c.m8)
-					c.emit_w8(R_T0, R_S2, npc, iram);
+				if (am == Sa1Ctx::AM_DP && c.d_zero)
+				{
+					uint8_t imm = c.u8((uint16_t)(c.pc + 1u));
+					c.wrote_mem = true;
+					c.add_cyc_emit(2);
+					c.e.sb(R_S2, imm, R_FP);
+					if (c.m8)
+						c.e.sb(R_S2, SPR_SA1_OPENBUS, R_S6);
+					else
+					{
+						c.e.srl(R_T9, R_S2, 8);
+						c.e.sb(R_T9, (int)imm + 1, R_FP);
+						c.e.sb(R_T9, SPR_SA1_OPENBUS, R_S6);
+					}
+					c.pc = (uint16_t)(c.pc + 2u);
+				}
+				else if ((am == Sa1Ctx::AM_LONG || am == Sa1Ctx::AM_LONGX) &&
+				         ((c.u24((uint16_t)(c.pc + 1u)) >> 16) >= 0x40u) &&
+				         ((c.u24((uint16_t)(c.pc + 1u)) >> 16) <= (am == Sa1Ctx::AM_LONG ? 0x4Fu : 0x4Eu)) &&
+				         SA1.WriteMap[c.u24((uint16_t)(c.pc + 1u)) >> 12] == (uint8 *)CMemory::MAP_SA1RAM)
+				{
+					/* Inline direct SA1RAM ($40..$4E) write into Memory.SRAM (24($sp)) */
+					uint32_t imm = c.u24((uint16_t)(c.pc + 1u));
+					c.wrote_mem = true;
+					c.add_cyc_emit(6);
+					c.e.li24(R_T0, imm & 0x3FFFFu);
+					if (am == Sa1Ctx::AM_LONGX)
+						c.e.addu(R_T0, R_T0, R_S3);
+					c.e.lui(R_T2, 0x0003);
+					c.e.ori(R_T2, R_T2, 0xFFFF);
+					c.e.and_(R_T0, R_T0, R_T2);
+					c.e.lw(R_T8, 24, R_SP);
+					c.e.addu(R_T1, R_T8, R_T0);
+					c.e.sb(R_S2, 0, R_T1);
+					if (c.m8)
+						c.e.sb(R_S2, SPR_SA1_OPENBUS, R_S6);
+					else
+					{
+						c.e.addiu(R_T0, R_T0, 1);
+						c.e.and_(R_T0, R_T0, R_T2);
+						c.e.addu(R_T1, R_T8, R_T0);
+						c.e.srl(R_T9, R_S2, 8);
+						c.e.sb(R_T9, 0, R_T1);
+						c.e.sb(R_T9, SPR_SA1_OPENBUS, R_S6);
+					}
+					c.pc = (uint16_t)(c.pc + 4u);
+				}
 				else
-					c.emit_w16(R_T0, R_S2, wrap, npc, iram);
-				c.pc = npc;
+				{
+					int wrap; bool iram; uint16_t npc;
+					c.emit_addr(am, true, wrap, iram, npc);
+					if (c.m8)
+						c.emit_w8(R_T0, R_S2, npc, iram);
+					else
+						c.emit_w16(R_T0, R_S2, wrap, npc, iram);
+					c.pc = npc;
+				}
 			}
 			else
 			{
-				int wrap; bool iram; uint16_t npc;
-				c.emit_addr(am, false, wrap, iram, npc);
-				if (c.m8)
-					c.emit_r8(R_T0, iram);
+				if (am == Sa1Ctx::AM_DP && c.d_zero)
+				{
+					uint8_t imm = c.u8((uint16_t)(c.pc + 1u));
+					c.add_cyc_emit(2);
+					if (c.m8)
+					{
+						c.add_cyc_emit(2);
+						c.e.lbu(R_V0, imm, R_FP);
+						c.e.sb(R_V0, SPR_SA1_OPENBUS, R_S6);
+					}
+					else
+					{
+						c.add_cyc_emit(4);
+						c.e.lbu(R_V0, imm, R_FP);
+						c.e.lbu(R_T9, (int)imm + 1, R_FP);
+						c.e.sb(R_T9, SPR_SA1_OPENBUS, R_S6);
+						c.e.sll(R_T9, R_T9, 8);
+						c.e.or_(R_V0, R_V0, R_T9);
+					}
+					c.emit_alu_a(alu_map[alu_idx]);
+					c.pc = (uint16_t)(c.pc + 2u);
+				}
 				else
 				{
-					c.emit_r16(R_T0, wrap, iram);
-					c.e.srl(R_AT, R_V0, 8);
-					c.e.sb(R_AT, SPR_SA1_OPENBUS, R_S6);
+					int wrap; bool iram; uint16_t npc;
+					c.emit_addr(am, false, wrap, iram, npc);
+					if (c.m8)
+						c.emit_r8(R_T0, iram);
+					else
+					{
+						c.emit_r16(R_T0, wrap, iram);
+						c.e.srl(R_AT, R_V0, 8);
+						c.e.sb(R_AT, SPR_SA1_OPENBUS, R_S6);
+					}
+					c.emit_alu_a(alu_map[alu_idx]);
+					c.pc = npc;
 				}
-				c.emit_alu_a(alu_map[alu_idx]);
-				c.pc = npc;
 			}
 			insns++;
 			continue;
@@ -1677,6 +1755,8 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			if (c.cur_worst_cyc + 6 > c.max_cyc) c.max_cyc = c.cur_worst_cyc + 6;
 
 			c.pc = after;
+			if (target < after)
+				stop_after = true;
 			break;
 		}
 
@@ -1741,7 +1821,7 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		if (!handled)
 			break;
 		insns++;
-		if (ended)
+		if (ended || stop_after)
 			break;
 	}
 
@@ -1863,7 +1943,8 @@ int ps2_sa1_jit_exec(int32_t limit)
 	uint32_t x8 = SA1CheckIndex() ? 1u : 0u;
 	uint32_t dl = (SA1Registers.DL != 0) ? 1u : 0u;
 	uint32_t dec = SA1CheckDecimal() ? 1u : 0u;
-	uint32_t tag_hi = 0x80000000u | (dec << 27) | (dl << 26) | (x8 << 25) | (m8 << 24) | (pb << 16);
+	uint32_t d0 = (SA1Registers.D.W == 0) ? 1u : 0u;
+	uint32_t tag_hi = 0x80000000u | (d0 << 28) | (dec << 27) | (dl << 26) | (x8 << 25) | (m8 << 24) | (pb << 16);
 	uint32_t tag = tag_hi | pc0;
 
 	const Sa1JitEntry *ent = sa1_lookup(tag);

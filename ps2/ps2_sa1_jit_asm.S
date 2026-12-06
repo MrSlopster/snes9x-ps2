@@ -220,6 +220,18 @@ ps2_sa1_r8:
 	sb	$v0, SPR_SA1_OPENBUS($s6)
 
 .Lr8_special:
+	ori	$at, $zero, MAP_PPU_VAL
+	bne	$10, $at, .Lr8_not_ppu
+	ori	$at, $zero, 0x230C
+	bne	$11, $at, .Lr8_slow
+	nop
+	/* $230C: VLD read port (L) = Memory.FillRAM[0x230C] = -0x0CF4($fp) */
+	lbu	$v0, -0x0CF4($fp)
+	addiu	$s0, $s0, 6
+	jr	$ra
+	sb	$v0, SPR_SA1_OPENBUS($s6)
+
+.Lr8_not_ppu:
 	ori	$at, $zero, MAP_SA1RAM_VAL
 	beq	$10, $at, .Lr8_sram
 	ori	$at, $zero, MAP_LOROM_SRAM_VAL
@@ -227,7 +239,7 @@ ps2_sa1_r8:
 	ori	$at, $zero, MAP_HIROM_SRAM_VAL
 	beq	$10, $at, .Lr8_sram
 	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lr8_chk_ppu
+	bne	$10, $at, .Lr8_slow
 	nop
 	/* MAP_BWRAM: SA1.BWRAM + (addr & 0x1FFF), +12 cycles */
 	ori	$9, $zero, SA1_OFF_BWRAM
@@ -237,18 +249,6 @@ ps2_sa1_r8:
 	addu	$10, $10, $11
 	lbu	$v0, 0($10)
 	addiu	$s0, $s0, 12		/* ONE_CYCLE * 2 */
-	jr	$ra
-	sb	$v0, SPR_SA1_OPENBUS($s6)
-
-.Lr8_chk_ppu:
-	ori	$at, $zero, MAP_PPU_VAL
-	bne	$10, $at, .Lr8_slow
-	ori	$at, $zero, 0x230C
-	bne	$11, $at, .Lr8_slow
-	nop
-	/* $230C: VLD read port (L) = Memory.FillRAM[0x230C] = -0x0CF4($fp) */
-	lbu	$v0, -0x0CF4($fp)
-	addiu	$s0, $s0, 6
 	jr	$ra
 	sb	$v0, SPR_SA1_OPENBUS($s6)
 
@@ -318,6 +318,19 @@ ps2_sa1_r16:
 	or	$v0, $v0, $12
 
 .Lr16_special:
+	ori	$at, $zero, MAP_PPU_VAL
+	bne	$10, $at, .Lr16_not_ppu
+	ori	$at, $zero, 0x2306
+	bne	$11, $at, .Lr16_slow
+	ori	$9, $zero, SA1_OFF_BWRAM
+	/* $2306/$2307: arithmetic result low 16 bits = (uint16)SA1.sum */
+	addu	$9, $s7, $9
+	lhu	$v0, SA1_TAIL_SUM_LO($9)
+	sb	$v0, SPR_SA1_OPENBUS($s6)
+	jr	$ra
+	addiu	$s0, $s0, 12
+
+.Lr16_not_ppu:
 	ori	$at, $zero, MAP_SA1RAM_VAL
 	beq	$10, $at, .Lr16_sram
 	ori	$at, $zero, MAP_LOROM_SRAM_VAL
@@ -325,7 +338,7 @@ ps2_sa1_r16:
 	ori	$at, $zero, MAP_HIROM_SRAM_VAL
 	beq	$10, $at, .Lr16_sram
 	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lr16_chk_ppu
+	bne	$10, $at, .Lr16_slow
 	nop
 	ori	$9, $zero, SA1_OFF_BWRAM
 	addu	$9, $s7, $9
@@ -339,19 +352,6 @@ ps2_sa1_r16:
 	addiu	$s0, $s0, 24
 	jr	$ra
 	or	$v0, $v0, $12
-
-.Lr16_chk_ppu:
-	ori	$at, $zero, MAP_PPU_VAL
-	bne	$10, $at, .Lr16_slow
-	ori	$at, $zero, 0x2306
-	bne	$11, $at, .Lr16_slow
-	ori	$9, $zero, SA1_OFF_BWRAM
-	/* $2306/$2307: arithmetic result low 16 bits = (uint16)SA1.sum */
-	addu	$9, $s7, $9
-	lhu	$v0, SA1_TAIL_SUM_LO($9)
-	sb	$v0, SPR_SA1_OPENBUS($s6)
-	jr	$ra
-	addiu	$s0, $s0, 12
 
 .Lr16_sram:
 	lw	$10, 24($sp)
@@ -513,28 +513,8 @@ ps2_sa1_w16:
 	sb	$12, 1($10)
 
 .Lw16_special:
-	ori	$at, $zero, MAP_SA1RAM_VAL
-	beq	$10, $at, .Lw16_sram
-	ori	$at, $zero, MAP_LOROM_SRAM_VAL
-	beq	$10, $at, .Lw16_sram
-	ori	$at, $zero, MAP_HIROM_SRAM_VAL
-	beq	$10, $at, .Lw16_sram
-	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lw16_chk_ppu
-	nop
-	ori	$9, $zero, SA1_OFF_BWRAM
-	addu	$9, $s7, $9
-	lw	$10, 0($9)
-	andi	$11, $a0, 0x1FFF
-	addu	$10, $10, $11
-	sb	$a1, 0($10)
-	srl	$12, $a1, 8
-	jr	$ra
-	sb	$12, 1($10)
-
-.Lw16_chk_ppu:
 	ori	$at, $zero, MAP_PPU_VAL
-	bne	$10, $at, .Lw16_slow
+	bne	$10, $at, .Lw16_not_ppu
 	nop
 	bne	$a2, $zero, .Lw16_slow	/* only WRAP_NONE + WRITE_01 */
 	ori	$at, $zero, 0x2251
@@ -569,6 +549,26 @@ ps2_sa1_w16:
 	sb	$10, -0x0DAE($fp)
 	jr	$ra
 	sh	$a1, SA1_TAIL_OP1($9)
+
+.Lw16_not_ppu:
+	ori	$at, $zero, MAP_SA1RAM_VAL
+	beq	$10, $at, .Lw16_sram
+	ori	$at, $zero, MAP_LOROM_SRAM_VAL
+	beq	$10, $at, .Lw16_sram
+	ori	$at, $zero, MAP_HIROM_SRAM_VAL
+	beq	$10, $at, .Lw16_sram
+	ori	$at, $zero, MAP_BWRAM_VAL
+	bne	$10, $at, .Lw16_slow
+	nop
+	ori	$9, $zero, SA1_OFF_BWRAM
+	addu	$9, $s7, $9
+	lw	$10, 0($9)
+	andi	$11, $a0, 0x1FFF
+	addu	$10, $10, $11
+	sb	$a1, 0($10)
+	srl	$12, $a1, 8
+	jr	$ra
+	sb	$12, 1($10)
 
 .Lw16_sram:
 	lw	$10, 24($sp)

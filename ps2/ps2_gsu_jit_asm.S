@@ -302,9 +302,15 @@ ps2_gsu_jit_link_tramp:
  * ===================================================================== */
 
 	.section .rodata
-	.align 4
+	.align 6
 .Lgsu_plot_pmask:
 	.half	0x0000, 0x00FF, 0xFF00, 0xFFFF
+	.align 6
+.Lgsu_plot_pmask4:
+	.word	0x00000000, 0x000000FF, 0x0000FF00, 0x0000FFFF
+	.word	0x00FF0000, 0x00FF00FF, 0x00FFFF00, 0x00FFFFFF
+	.word	0xFF000000, 0xFF0000FF, 0xFF00FF00, 0xFF00FFFF
+	.word	0xFFFF0000, 0xFFFF00FF, 0xFFFFFF00, 0xFFFFFFFF
 
 	.text
 
@@ -374,15 +380,64 @@ ps2_gsu_plot_mode0:
 ps2_gsu_plot_mode1:
 	lw	$8, OFF_R1($s0)
 	lw	$9, OFF_R2($s0)
+	lw	$12, OFF_POR($s0)
+	lw	$13, OFF_COLOR($s0)
 	addiu	$10, $8, 1
 	sw	$10, OFF_R1($s0)
+	/* Fast path: neither PLOT_TRANSPARENT (1) nor PLOT_DITHER (2) set (100% of Yoshi!) */
+	andi	$14, $12, 3
+	bne	$14, $zero, .Lp1_por_slow
+	andi	$14, $13, 0x0F
+	beq	$14, $zero, .Lplot_done
+	andi	$9, $9, 0xFF
+	lw	$11, OFF_SCREENHEIGHT($s0)
+	sltu	$at, $9, $11
+	beq	$at, $zero, .Lplot_done
+	andi	$8, $8, 0xFF
+.Lp1_addr:
+	srl	$10, $9, 3
+	sll	$10, $10, 2
+	addu	$10, $s0, $10
+	lw	$11, OFF_APVSCREEN($10)
+	srl	$10, $8, 3
+	sll	$10, $10, 2
+	addu	$10, $s0, $10
+	lw	$12, OFF_X($10)
+	andi	$9, $9, 7
+	sll	$9, $9, 1
+	addu	$11, $11, $12
+	addu	$11, $11, $9		/* a16 */
+
+	/* Load both plane-pair masks via 1 word load from 64-byte table, interleaved with tile loads */
+	lui	$24, %hi(.Lgsu_plot_pmask4)
+	addiu	$24, $24, %lo(.Lgsu_plot_pmask4)
+	andi	$25, $13, 0x0F
+	sll	$25, $25, 2
+	addu	$25, $24, $25
+	lw	$25, 0($25)
+	lhu	$10, 0($11)
+	lhu	$12, 16($11)
+	andi	$8, $8, 7
+	ori	$14, $zero, 0x8080
+	srlv	$14, $14, $8		/* m (upper 16 bits = 0) */
+	nor	$15, $14, $zero		/* ~m */
+	srl	$24, $25, 16		/* planes 2-3 */
+	and	$25, $25, $14		/* planes 0-1 & m */
+	and	$24, $24, $14		/* planes 2-3 & m */
+	and	$10, $10, $15
+	and	$12, $12, $15
+	or	$10, $10, $25
+	or	$12, $12, $24
+	sh	$10, 0($11)
+	jr	$ra
+	sh	$12, 16($11)
+
+.Lp1_por_slow:
 	andi	$8, $8, 0xFF
 	andi	$9, $9, 0xFF
 	lw	$11, OFF_SCREENHEIGHT($s0)
 	sltu	$at, $9, $11
 	beq	$at, $zero, .Lplot_done
-	lw	$12, OFF_POR($s0)
-	lw	$13, OFF_COLOR($s0)
 	andi	$14, $12, 1
 	bne	$14, $zero, .Lp1_col
 	andi	$14, $13, 0x0F
@@ -395,49 +450,8 @@ ps2_gsu_plot_mode1:
 	andi	$15, $15, 1
 	beq	$15, $zero, .Lp1_addr
 	nop
+	b	.Lp1_addr
 	srl	$13, $13, 4
-.Lp1_addr:
-	srl	$10, $9, 3
-	sll	$10, $10, 2
-	addu	$10, $s0, $10
-	lw	$11, OFF_APVSCREEN($10)
-	srl	$10, $8, 3
-	sll	$10, $10, 2
-	addu	$10, $s0, $10
-	lw	$12, OFF_X($10)
-	addu	$11, $11, $12
-	andi	$9, $9, 7
-	sll	$9, $9, 1
-	addu	$11, $11, $9		/* a16 */
-
-	andi	$8, $8, 7
-	ori	$14, $zero, 0x8080
-	srlv	$14, $14, $8		/* m */
-	nor	$15, $14, $zero		/* ~m */
-	lui	$24, %hi(.Lgsu_plot_pmask)
-	addiu	$24, $24, %lo(.Lgsu_plot_pmask)
-
-	andi	$25, $13, 3
-	sll	$25, $25, 1
-	addu	$25, $24, $25
-	lhu	$25, 0($25)
-	lhu	$10, 0($11)
-	and	$10, $10, $15
-	and	$25, $25, $14
-	or	$10, $10, $25
-	sh	$10, 0($11)
-
-	srl	$25, $13, 2
-	andi	$25, $25, 3
-	sll	$25, $25, 1
-	addu	$25, $24, $25
-	lhu	$25, 0($25)
-	lhu	$10, 16($11)
-	and	$10, $10, $15
-	and	$25, $25, $14
-	or	$10, $10, $25
-	jr	$ra
-	sh	$10, 16($11)
 
 /* Mode 3 (8bpp, 256 colors) */
 	.globl ps2_gsu_plot_mode3

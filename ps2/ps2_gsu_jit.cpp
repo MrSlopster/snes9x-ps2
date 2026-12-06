@@ -402,17 +402,18 @@ struct GsuCompileCtx
 		/* reg_c holds color byte (low 8 bits) in R_T0 (clobbers R_T0, R_T1, R_T2, R_T3) */
 		e.andi(R_T0, reg_c, 0xFF);
 		e.lw(R_T1, (int)offsetof(FxRegs_s, vPlotOptionReg), R_S0);
-		/* if (por & PLOT_HIGHNIBBLE (0x08)) c = (c & 0xf0) | (c >> 4); */
+		/* Fast path: neither PLOT_HIGHNIBBLE nor PLOT_FREEZEHIGH set (~52% of Yoshi, 100% sfx_bench) */
+		e.andi(R_T2, R_T1, PLOT_HIGHNIBBLE | PLOT_FREEZEHIGH);
+		uint32_t *br_fast = e.beq(R_T2, R_ZERO);
 		e.andi(R_T2, R_T1, PLOT_HIGHNIBBLE);
+		/* if (por & PLOT_HIGHNIBBLE (0x08)) c = (c & 0xf0) | (c >> 4); */
 		uint32_t *br_hi = e.beq(R_T2, R_ZERO);
-		e.nop();
-		e.andi(R_T2, R_T0, 0xF0);
-		e.srl(R_T3, R_T0, 4);
-		e.or_(R_T0, R_T2, R_T3);
-		e.patch_br(br_hi);
-		/* if (por & PLOT_FREEZEHIGH (0x04)) vColorReg = (vColorReg & 0xf0) | (c & 0x0f);
-		 * else vColorReg = c; */
 		e.andi(R_T2, R_T1, PLOT_FREEZEHIGH);
+		e.andi(R_T3, R_T0, 0xF0);
+		e.srl(R_T1, R_T0, 4);
+		e.or_(R_T0, R_T3, R_T1);
+		e.patch_br(br_hi);
+		/* if (por & PLOT_FREEZEHIGH (0x04)) vColorReg = (vColorReg & 0xf0) | (c & 0x0f); */
 		uint32_t *br_frz = e.beq(R_T2, R_ZERO);
 		e.nop();
 		e.lw(R_T3, (int)offsetof(FxRegs_s, vColorReg), R_S0);
@@ -420,7 +421,36 @@ struct GsuCompileCtx
 		e.andi(R_T0, R_T0, 0x0F);
 		e.or_(R_T0, R_T3, R_T0);
 		e.patch_br(br_frz);
+		e.patch_br(br_fast);
 		e.sw(R_T0, (int)offsetof(FxRegs_s, vColorReg), R_S0);
+	}
+
+	/* Peek ahead in the current block: true iff the next non-prefix opcode
+	 * will execute in this block and unconditionally overwrite S, Z, C, V
+	 * without reading any flags (e.g. MERGE -> ADD -> SUB in Yoshi's loops). */
+	bool next_clobbers_all_flags(uint16_t scan, int cur_insns) const
+	{
+		if (cur_insns + 1 >= GSU_MAX_INSNS || num_stubs >= 14)
+			return false;
+		uint32_t dr = 0, na = 0, fb = 0;
+		for (int k = 0; k < 4; k++)
+		{
+			if (scan >= 0xFFE8u || !lines_fit(min_pc, (uint16_t)(scan + 1u)))
+				return false;
+			uint8_t op = prg[scan];
+			if (op >= 0x10 && op <= 0x1f && !fb) { dr = op & 15u; scan++; continue; }
+			if (op >= 0x20 && op <= 0x2f)        { fb = 1; dr = op & 15u; scan++; continue; }
+			if (op >= 0x3d && op <= 0x3f)        { na = (op == 0x3d) ? (na | 1u) : (op == 0x3e) ? (na | 2u) : 3u; fb = 0; scan++; continue; }
+			if (op >= 0xb0 && op <= 0xbf && !fb) { scan++; continue; }
+			if (op == 0x70 && dr != 15u)
+				return true;
+			if (op >= 0x50 && op <= 0x5f && (na & 1u) == 0u && dr != 15u)
+				return true;
+			if (op >= 0x60 && op <= 0x6f && na != 1u && (na == 3u || dr != 15u))
+				return true;
+			return false;
+		}
+		return false;
 	}
 
 	inline int32_t ds_extra_cycles(uint8_t ds_op) const
@@ -479,7 +509,7 @@ struct GsuCompileCtx
 	/* Emit any safe 1-byte opcode (used both inline and for delay slots!).
 	 * `cur_r15` is only used if sreg==15 or n==15 (never true for delay slots).
 	 * Returns extra cycles (beyond the 1 fetch cycle). */
-	int32_t emit_simple_1byte(uint8_t op, uint32_t sreg, uint32_t dreg, uint32_t alt, uint16_t cur_r15)
+	int32_t emit_simple_1byte(uint8_t op, uint32_t sreg, uint32_t dreg, uint32_t alt, uint16_t cur_r15, bool dead_flags = false)
 	{
 		uint32_t n = op & 0x0Fu;
 		switch (op)
@@ -576,14 +606,22 @@ struct GsuCompileCtx
 
 		case 0x50 ... 0x5f: /* ADD / ADC */
 			load_reg(R_T0, sreg, cur_r15);
-			e.andi(R_T0, R_T0, 0xFFFF);
 			if (alt & 2)
 				e.li16(R_T1, n);
 			else
-			{
 				load_reg(R_T1, n, cur_r15);
-				e.andi(R_T1, R_T1, 0xFFFF);
+			if (dead_flags)
+			{
+				e.addu(R_T2, R_T0, R_T1);
+				if (alt & 1)
+					e.addu(R_T2, R_T2, R_S4);
+				e.andi(R_T2, R_T2, 0xFFFF);
+				store_reg(R_T2, dreg);
+				return 0;
 			}
+			e.andi(R_T0, R_T0, 0xFFFF);
+			if (!(alt & 2))
+				e.andi(R_T1, R_T1, 0xFFFF);
 			e.addu(R_S3, R_T0, R_T1);
 			if (alt & 1)
 				e.addu(R_S3, R_S3, R_S4);
@@ -599,14 +637,25 @@ struct GsuCompileCtx
 
 		case 0x60 ... 0x6f: /* SUB / SBC / CMP */
 			load_reg(R_T0, sreg, cur_r15);
-			e.andi(R_T0, R_T0, 0xFFFF);
 			if (alt == 2)
 				e.li16(R_T1, n);
 			else
-			{
 				load_reg(R_T1, n, cur_r15);
-				e.andi(R_T1, R_T1, 0xFFFF);
+			if (dead_flags && alt != 3)
+			{
+				e.subu(R_T2, R_T0, R_T1);
+				if (alt == 1)
+				{
+					e.xori(R_T3, R_S4, 1);
+					e.subu(R_T2, R_T2, R_T3);
+				}
+				e.andi(R_T2, R_T2, 0xFFFF);
+				store_reg(R_T2, dreg);
+				return 0;
 			}
+			e.andi(R_T0, R_T0, 0xFFFF);
+			if (alt != 2)
+				e.andi(R_T1, R_T1, 0xFFFF);
 			e.subu(R_S3, R_T0, R_T1);
 			if (alt == 1)
 			{
@@ -632,6 +681,8 @@ struct GsuCompileCtx
 			e.srl(R_T1, R_T1, 8);
 			e.or_(R_T0, R_T0, R_T1);
 			store_reg(R_T0, dreg);
+			if (dead_flags)
+				return 0;
 			e.andi(R_T1, R_T0, 0xC0C0);
 			e.sll(R_S7, R_T1, 16);
 			e.andi(R_T1, R_T0, 0xF0F0);
@@ -1245,8 +1296,8 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			c.pc = fall;
 			sreg = dreg = alt = flag_b = 0;
 			insns++;
-			if (target == c.start_pc)
-				break; /* keep self-loop block minimal (1-2 lines, small max_cyc) */
+			if (target < fall)
+				break; /* stop after backward Bcc to avoid duplicating outer loops */
 			continue;
 		}
 
@@ -1575,10 +1626,11 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		}
 
 		c.touch_pc((uint16_t)(c.pc + 1u));
-		int32_t extra = c.emit_simple_1byte(op, sreg, dreg, alt, cur_r15);
+		uint32_t wrote_r13 = (writes_dreg && dreg == 13);
+		bool dead_fl = !wrote_r13 && c.next_clobbers_all_flags((uint16_t)(c.pc + 1u), insns);
+		int32_t extra = c.emit_simple_1byte(op, sreg, dreg, alt, cur_r15, dead_fl);
 		c.add_cyc((int32_t)c.f_cost + extra);
 		c.pc++;
-		uint32_t wrote_r13 = (writes_dreg && dreg == 13);
 		sreg = dreg = alt = flag_b = 0;
 		insns++;
 		if (wrote_r13)
