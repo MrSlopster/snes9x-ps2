@@ -53,9 +53,18 @@
 #define MAP_PPU_VAL        1
 #define MAP_LOROM_SRAM_VAL 2
 #define MAP_HIROM_SRAM_VAL 4
-#define MAP_SA1RAM_VAL     6
-#define MAP_BWRAM_VAL      7
-#define MAP_LAST_VAL       19
+#define MAP_SA1RAM_VAL        6
+#define MAP_BWRAM_VAL         7
+#define MAP_BWRAM_BITMAP_VAL  8
+#define MAP_LAST_VAL          19
+
+/* Offsets relative to (&SA1 + SA1_OFF_BWRAM) */
+#define SA1_TAIL_ARITH_OP  0x18
+#define SA1_TAIL_OP1       0x1C
+#define SA1_TAIL_OP2       0x1E
+#define SA1_TAIL_SUM_LO    0x20
+#define SA1_TAIL_SUM_HI    0x24
+#define SA1_TAIL_VBFMT     0x29
 
 	.set noreorder
 	.set noat
@@ -218,9 +227,9 @@ ps2_sa1_r8:
 	ori	$at, $zero, MAP_HIROM_SRAM_VAL
 	beq	$10, $at, .Lr8_sram
 	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lr8_slow
+	bne	$10, $at, .Lr8_chk_ppu
 	nop
-	/* MAP_BWRAM: SA1.BWRAM + (addr & 0x1FFF), +4 cycles */
+	/* MAP_BWRAM: SA1.BWRAM + (addr & 0x1FFF), +12 cycles */
 	ori	$9, $zero, SA1_OFF_BWRAM
 	addu	$9, $s7, $9
 	lw	$10, 0($9)
@@ -228,6 +237,18 @@ ps2_sa1_r8:
 	addu	$10, $10, $11
 	lbu	$v0, 0($10)
 	addiu	$s0, $s0, 12		/* ONE_CYCLE * 2 */
+	jr	$ra
+	sb	$v0, SPR_SA1_OPENBUS($s6)
+
+.Lr8_chk_ppu:
+	ori	$at, $zero, MAP_PPU_VAL
+	bne	$10, $at, .Lr8_slow
+	ori	$at, $zero, 0x230C
+	bne	$11, $at, .Lr8_slow
+	nop
+	/* $230C: VLD read port (L) = Memory.FillRAM[0x230C] = -0x0CF4($fp) */
+	lbu	$v0, -0x0CF4($fp)
+	addiu	$s0, $s0, 6
 	jr	$ra
 	sb	$v0, SPR_SA1_OPENBUS($s6)
 
@@ -304,7 +325,7 @@ ps2_sa1_r16:
 	ori	$at, $zero, MAP_HIROM_SRAM_VAL
 	beq	$10, $at, .Lr16_sram
 	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lr16_slow
+	bne	$10, $at, .Lr16_chk_ppu
 	nop
 	ori	$9, $zero, SA1_OFF_BWRAM
 	addu	$9, $s7, $9
@@ -318,6 +339,19 @@ ps2_sa1_r16:
 	addiu	$s0, $s0, 24
 	jr	$ra
 	or	$v0, $v0, $12
+
+.Lr16_chk_ppu:
+	ori	$at, $zero, MAP_PPU_VAL
+	bne	$10, $at, .Lr16_slow
+	ori	$at, $zero, 0x2306
+	bne	$11, $at, .Lr16_slow
+	ori	$9, $zero, SA1_OFF_BWRAM
+	/* $2306/$2307: arithmetic result low 16 bits = (uint16)SA1.sum */
+	addu	$9, $s7, $9
+	lhu	$v0, SA1_TAIL_SUM_LO($9)
+	sb	$v0, SPR_SA1_OPENBUS($s6)
+	jr	$ra
+	addiu	$s0, $s0, 12
 
 .Lr16_sram:
 	lw	$10, 24($sp)
@@ -373,7 +407,7 @@ ps2_sa1_w8:
 	ori	$at, $zero, MAP_HIROM_SRAM_VAL
 	beq	$10, $at, .Lw8_sram
 	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lw8_slow
+	bne	$10, $at, .Lw8_chk_bmp
 	nop
 	ori	$9, $zero, SA1_OFF_BWRAM
 	addu	$9, $s7, $9
@@ -382,6 +416,34 @@ ps2_sa1_w8:
 	addu	$10, $10, $11
 	jr	$ra
 	sb	$a1, 0($10)
+
+.Lw8_chk_bmp:
+	ori	$at, $zero, MAP_BWRAM_BITMAP_VAL
+	bne	$10, $at, .Lw8_slow
+	ori	$9, $zero, SA1_OFF_BWRAM
+	addu	$9, $s7, $9
+	lbu	$8, SA1_TAIL_VBFMT($9)
+	ori	$at, $zero, 2
+	beq	$8, $at, .Lw8_slow
+	lw	$10, 24($sp)		/* Memory.SRAM */
+	/* 4bpp virtual bitmap: SRAM[(addr >> 1) & 0x3FFFF], nibble (addr & 1) << 2 */
+	srl	$11, $a0, 1
+	lui	$8, 0x0003
+	ori	$8, $8, 0xFFFF
+	and	$11, $11, $8
+	addu	$10, $10, $11
+	andi	$12, $a0, 1
+	sll	$12, $12, 2
+	ori	$8, $zero, 15
+	sllv	$8, $8, $12
+	nor	$8, $8, $zero
+	andi	$9, $a1, 15
+	sllv	$9, $9, $12
+	lbu	$11, 0($10)
+	and	$11, $11, $8
+	or	$11, $11, $9
+	jr	$ra
+	sb	$11, 0($10)
 
 .Lw8_sram:
 	lw	$10, 24($sp)
@@ -458,7 +520,7 @@ ps2_sa1_w16:
 	ori	$at, $zero, MAP_HIROM_SRAM_VAL
 	beq	$10, $at, .Lw16_sram
 	ori	$at, $zero, MAP_BWRAM_VAL
-	bne	$10, $at, .Lw16_slow
+	bne	$10, $at, .Lw16_chk_ppu
 	nop
 	ori	$9, $zero, SA1_OFF_BWRAM
 	addu	$9, $s7, $9
@@ -469,6 +531,44 @@ ps2_sa1_w16:
 	srl	$12, $a1, 8
 	jr	$ra
 	sb	$12, 1($10)
+
+.Lw16_chk_ppu:
+	ori	$at, $zero, MAP_PPU_VAL
+	bne	$10, $at, .Lw16_slow
+	nop
+	bne	$a2, $zero, .Lw16_slow	/* only WRAP_NONE + WRITE_01 */
+	ori	$at, $zero, 0x2251
+	beq	$11, $at, .Lw16_2251
+	ori	$at, $zero, 0x2253
+	bne	$11, $at, .Lw16_slow
+	ori	$9, $zero, SA1_OFF_BWRAM
+	/* $2253/$2254: MB -> trigger HW signed 16x16 mul when arithmetic_op == 0 */
+	addu	$9, $s7, $9
+	lw	$12, SA1_TAIL_ARITH_OP($9)
+	bne	$12, $zero, .Lw16_slow
+	srl	$10, $a1, 8
+	sb	$a1, -0x0DAD($fp)
+	sb	$10, -0x0DAC($fp)
+	lh	$8, SA1_TAIL_OP1($9)	/* (int16)SA1.op1 */
+	sll	$11, $a1, 16
+	sra	$11, $11, 16		/* (int16)word */
+	mult	$8, $11
+	mflo	$8
+	sra	$11, $8, 31		/* sign-extend 32->64 to match C uint64 sum */
+	sw	$8, SA1_TAIL_SUM_LO($9)
+	sw	$11, SA1_TAIL_SUM_HI($9)
+	jr	$ra
+	sh	$zero, SA1_TAIL_OP2($9)
+
+.Lw16_2251:
+	/* $2251/$2252: MA -> SA1.op1 = word */
+	ori	$9, $zero, SA1_OFF_BWRAM
+	addu	$9, $s7, $9
+	sb	$a1, -0x0DAF($fp)
+	srl	$10, $a1, 8
+	sb	$10, -0x0DAE($fp)
+	jr	$ra
+	sh	$a1, SA1_TAIL_OP1($9)
 
 .Lw16_sram:
 	lw	$10, 24($sp)

@@ -50,12 +50,18 @@ static_assert(offsetof(SSA1, Cycles) == 0x0018, "Cycles");
 static_assert(offsetof(SSA1, Map) == 0x0068, "Map");
 static_assert(offsetof(SSA1, WriteMap) == 0x4128, "WriteMap");
 static_assert(offsetof(SSA1, BWRAM) == 0x8128, "BWRAM");
+static_assert(offsetof(SSA1, arithmetic_op) == 0x8140, "arithmetic_op");
+static_assert(offsetof(SSA1, op1) == 0x8144, "op1");
+static_assert(offsetof(SSA1, op2) == 0x8146, "op2");
+static_assert(offsetof(SSA1, sum) == 0x8148, "sum");
+static_assert(offsetof(SSA1, VirtualBitmapFormat) == 0x8151, "VirtualBitmapFormat");
 
 static_assert((int)CMemory::MAP_PPU == 1, "MAP_PPU");
 static_assert((int)CMemory::MAP_LOROM_SRAM == 2, "MAP_LOROM_SRAM");
 static_assert((int)CMemory::MAP_HIROM_SRAM == 4, "MAP_HIROM_SRAM");
 static_assert((int)CMemory::MAP_SA1RAM == 6, "MAP_SA1RAM");
 static_assert((int)CMemory::MAP_BWRAM == 7, "MAP_BWRAM");
+static_assert((int)CMemory::MAP_BWRAM_BITMAP == 8, "MAP_BWRAM_BITMAP");
 static_assert((int)CMemory::MAP_LAST == 19, "MAP_LAST");
 
 #define SPR_SA1_DB       0x00E4
@@ -1841,17 +1847,17 @@ extern "C" void *ps2_sa1_jit_resolve_link(uint32_t *slot, uint32_t target_pc, ui
 	return ent->code;
 }
 
-bool ps2_sa1_jit_exec(int32_t limit)
+int ps2_sa1_jit_exec(int32_t limit)
 {
 	if (__builtin_expect(!sa1_ready && !sa1_ensure_alloc(), 0))
-		return false;
+		return 0;
 	if (SA1.Cycles >= limit || SA1.Flags || SA1.WaitingForInterrupt || SA1CheckEmulation() || SA1.MemSpeed != ONE_CYCLE)
-		return false;
+		return 0;
 
 	uint16_t pc0 = SA1Registers.PCw;
 	uint32_t pb = SA1Registers.PB;
 	if (!sa1_block_is_rom(pb, pc0))
-		return false;
+		return 0;
 
 	uint32_t m8 = SA1CheckMemory() ? 1u : 0u;
 	uint32_t x8 = SA1CheckIndex() ? 1u : 0u;
@@ -1865,10 +1871,12 @@ bool ps2_sa1_jit_exec(int32_t limit)
 	{
 		ent = sa1_compile_block(tag, tag_hi, pc0);
 		if (!ent)
-			return false;
+			return 0;
 	}
-	if (ent->code == SA1_REJECT || SA1.Cycles + ent->max_cyc >= limit)
-		return false;
+	if (ent->code == SA1_REJECT)
+		return 0;
+	if (SA1.Cycles + ent->max_cyc >= limit)
+		return -1; /* tail: finish slice in interpreter without compiling mid-loop blocks */
 
 	uint32_t p_before = SA1Registers.PL;
 	int32_t cyc_before = SA1.Cycles;
@@ -1888,12 +1896,14 @@ bool ps2_sa1_jit_exec(int32_t limit)
 	if (((SA1Registers.PCw ^ pc0) & ~MEMMAP_MASK) != 0)
 		S9xSA1SetPCBase(SA1Registers.PBPC);
 
-	return SA1.Cycles != cyc_before;
+	if (SA1.Cycles != cyc_before)
+		return 1;
+	return -1;
 }
 
 #else
 
 void ps2_sa1_jit_reset(void) {}
-bool ps2_sa1_jit_exec(int32_t limit) { (void)limit; return false; }
+int ps2_sa1_jit_exec(int32_t limit) { (void)limit; return 0; }
 
 #endif

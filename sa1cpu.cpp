@@ -508,14 +508,23 @@ void S9xSA1MainLoop (void)
 		return;
 #endif
 
+#ifdef _MIPS_ARCH_R5900
+	bool sa1_jit_tail = false;
+#endif
 	for (; SA1.Cycles < cycles && !(fillram[0x2200] & 0x60);)
 	{
 	#ifdef _MIPS_ARCH_R5900
 		extern int ps2_jit_enabled;
-		extern bool ps2_sa1_jit_exec(int32_t limit);
-		if (ps2_jit_enabled && !S9xSA1IdleLoopLive && SA1.PCBase &&
-		    (cycles - SA1.Cycles) >= 60 && ps2_sa1_jit_exec(cycles))
-			continue;
+		extern int ps2_sa1_jit_exec(int32_t limit);
+		if (ps2_jit_enabled && !sa1_jit_tail && !S9xSA1IdleLoopLive && SA1.PCBase &&
+		    (cycles - SA1.Cycles) >= 60)
+		{
+			int r = ps2_sa1_jit_exec(cycles);
+			if (r > 0)
+				continue;
+			if (r < 0)
+				sa1_jit_tail = true;
+		}
 	#endif
 	#ifdef DEBUGGER
 		if (SA1.Flags & TRACE_FLAG)
@@ -564,7 +573,11 @@ static void S9xSA1UpdateTimer (void) // FIXME
 	if (Memory.FillRAM[0x2210] & 0x80)
 	{
 		SA1.HCounter += (SA1.Cycles - SA1.PrevCycles);
+	#ifdef _EE
+		while (SA1.HCounter >= 0x800)
+	#else
 		if (SA1.HCounter >= 0x800)
+	#endif
 		{
 			SA1.HCounter -= 0x800;
 			SA1.PrevHCounter -= 0x800;
@@ -575,7 +588,11 @@ static void S9xSA1UpdateTimer (void) // FIXME
 	else
 	{
 		SA1.HCounter += (SA1.Cycles - SA1.PrevCycles);
+	#ifdef _EE
+		while (SA1.HCounter >= Timings.H_Max_Master)
+	#else
 		if (SA1.HCounter >= Timings.H_Max_Master)
+	#endif
 		{
 			SA1.HCounter -= Timings.H_Max_Master;
 			SA1.PrevHCounter -= Timings.H_Max_Master;

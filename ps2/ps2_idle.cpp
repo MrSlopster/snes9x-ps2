@@ -61,9 +61,11 @@ static bool direct(uint32 address)
 	return Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT] >= (uint8 *)CMemory::MAP_LAST;
 }
 
-/* SuperFX $3000-$32ff except $3031 (which clears IRQExternal and bit 7):
- * pure read of Memory.FillRAM[address & 0xffff]. GSU only runs at
- * HC_HCOUNTER_MAX_EVENT (where skips stop) or on CPU writes. */
+/* SuperFX $3000-$32ff: pure read of Memory.FillRAM[address & 0xffff].
+ * $3031 clears IRQExternal and bit 7 of FillRAM[0x3031], so it is also a
+ * pure read whenever both are already clear (e.g. Yoshi's Island 16-bit
+ * BIT $3030 ; BNE -5 wait loop). GSU only runs at HC_HCOUNTER_MAX_EVENT
+ * (where skips stop) or on CPU writes. */
 static bool sfx_pure_reg(uint32 address)
 {
 	if (!Settings.SuperFX)
@@ -71,7 +73,9 @@ static bool sfx_pure_reg(uint32 address)
 	if (Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT] != (uint8 *)CMemory::MAP_PPU)
 		return false;
 	uint16 r = (uint16)(address & 0xffff);
-	return r >= 0x3000 && r <= 0x32ff && r != 0x3031;
+	if (r == 0x3031)
+		return !CPU.IRQExternal && !(Memory.FillRAM[0x3031] & 0x80);
+	return r >= 0x3000 && r <= 0x32ff;
 }
 
 static bool pure_byte(uint32 address)
@@ -641,7 +645,8 @@ void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 
 	/* Anything pending that the main loop would act on: don't touch. */
 	if (CPU.NMIPending || CPU.IRQLine || CPU.IRQExternal || CPU.WaitingForInterrupt ||
-	    Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG))
+	    Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG) ||
+	    (Settings.SuperFX && (Memory.FillRAM[0x3031] & 0x80)))
 	{
 		S9xIdleLoopLive = 0;
 		return;

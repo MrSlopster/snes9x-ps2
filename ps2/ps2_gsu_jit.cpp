@@ -335,6 +335,8 @@ struct GsuCompileCtx
 	uint16_t pc;
 	uint16_t min_pc;
 	uint16_t max_pc;
+	uint16_t cache_base;
+	uint32_t cache_mask;
 	uint32_t *body_top;
 
 	int32_t pending_cyc;
@@ -958,6 +960,8 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 	c.pc = start_pc;
 	c.min_pc = start_pc;
 	c.max_pc = start_pc;
+	c.cache_base = (uint16_t)GSU.vCacheBaseReg;
+	c.cache_mask = GSU.vCacheMask;
 
 	/* Reserve prologue words (17 for cached, 14 for uncached) */
 	uint32_t prologue_words = cached ? 17u : 14u;
@@ -979,6 +983,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 	uint32_t sreg = 0, dreg = 0, alt = 0, flag_b = 0;
 	int insns = 0;
 	bool ended = false;
+	bool stopped_by_lines = false;
 
 	auto save_clean = [&]() {
 		clean_p = c.e.p;
@@ -1024,9 +1029,10 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		uint32_t n = op & 0x0Fu;
 		uint16_t cur_r15 = (uint16_t)(c.pc + 1u);
 
-		/* Check if fetching pc + 1 fits within our 15-line cache span */
+		/* Check if fetching pc + 1 fits within our 15-line cache span & hot cache lines */
 		if (!c.lines_fit(c.min_pc, (uint16_t)(c.pc + 1u)))
 		{
+			stopped_by_lines = true;
 			restore_clean();
 			break;
 		}
@@ -1120,6 +1126,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		{
 			if (!is_clean || !c.lines_fit(c.min_pc, (uint16_t)(c.pc + 2u)))
 			{
+				stopped_by_lines = is_clean;
 				restore_clean();
 				break;
 			}
@@ -1172,8 +1179,9 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		/* Conditional branches BGE..BVS (0x06..0x0f) */
 		if (op >= 0x06 && op <= 0x0f)
 		{
-			if (!is_clean || !c.lines_fit(c.min_pc, (uint16_t)(c.pc + 3u)))
+			if (!is_clean || !c.lines_fit(c.min_pc, (uint16_t)(c.pc + 2u)))
 			{
+				stopped_by_lines = is_clean;
 				restore_clean();
 				break;
 			}
@@ -1181,6 +1189,8 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			uint8_t ds_op = c.prg[(uint16_t)(c.pc + 2u)];
 			uint16_t target = (uint16_t)(c.pc + 2 + (int)disp);
 			uint16_t fall = (uint16_t)(c.pc + 3u);
+			bool fall_hot = c.lines_fit(c.min_pc, fall) &&
+			                (target != c.start_pc || (fall >> 4) == ((uint16_t)(c.pc + 2u) >> 4));
 
 			if (!gsu_is_safe_delay_slot(ds_op))
 			{
@@ -1189,7 +1199,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 				break;
 			}
 
-			c.touch_pc(fall);
+			c.touch_pc(fall_hot ? fall : (uint16_t)(c.pc + 2u));
 			c.add_cyc((int32_t)(c.f_cost * 2u));
 
 			uint32_t *br = c.emit_cond_branch_taken(op);
@@ -1215,12 +1225,28 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 				if (tcyc > c.max_cyc) c.max_cyc = tcyc;
 			}
 
+			if (!fall_hot)
+			{
+				/* Fallthrough line is cold: exit cleanly before ds_op so interpreter fills it */
+				c.flush_cyc();
+				c.e.li16(R_T0, fall);
+				c.e.sw(R_T0, 15 * 4, R_S0);
+				c.e.li16(R_T1, ds_op);
+				c.e.j((const void *)ps2_gsu_jit_exit_raw);
+				c.e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+				insns++;
+				ended = true;
+				break;
+			}
+
 			/* Fallthrough path: execute ds_op inline, charge fetch of `fall`, continue compiling at `fall`! */
 			int32_t extra = c.emit_simple_1byte(ds_op, 0, 0, 0, 0);
 			c.add_cyc((int32_t)c.f_cost + extra);
 			c.pc = fall;
 			sreg = dreg = alt = flag_b = 0;
 			insns++;
+			if (target == c.start_pc)
+				break; /* keep self-loop block minimal (1-2 lines, small max_cyc) */
 			continue;
 		}
 
@@ -1269,19 +1295,16 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		/* LOOP (0x3c) */
 		if (op == 0x3c)
 		{
-			if (!c.lines_fit(c.min_pc, (uint16_t)(c.pc + 2u)))
-			{
-				restore_clean();
-				break;
-			}
 			uint8_t ds_op = c.prg[(uint16_t)(c.pc + 1u)];
 			uint16_t fall = (uint16_t)(c.pc + 2u);
+			bool fall_hot = c.lines_fit(c.min_pc, fall) &&
+			                ((fall >> 4) == ((uint16_t)(c.pc + 1u) >> 4));
 			if (!gsu_is_safe_delay_slot(ds_op))
 			{
 				restore_clean();
 				break;
 			}
-			c.touch_pc(fall);
+			c.touch_pc(fall_hot ? fall : (uint16_t)(c.pc + 1u));
 			c.add_cyc((int32_t)c.f_cost);
 
 			/* v = --reg[12]; sign = zero = v; */
@@ -1310,13 +1333,27 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 				if (tcyc > c.max_cyc) c.max_cyc = tcyc;
 			}
 
-			/* Fallthrough (R12 == 0): execute ds_op inline, charge fetch of `fall`, continue at `fall` */
+			if (!fall_hot)
+			{
+				/* Fallthrough line is cold (e.g. LOOP1 08:C70C..C70F -> C710): exit cleanly on final R12==0! */
+				c.flush_cyc();
+				c.e.li16(R_T0, fall);
+				c.e.sw(R_T0, 15 * 4, R_S0);
+				c.e.li16(R_T1, ds_op);
+				c.e.j((const void *)ps2_gsu_jit_exit_raw);
+				c.e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+				insns++;
+				ended = true;
+				break;
+			}
+
+			/* Fallthrough (R12 == 0): execute ds_op inline, charge fetch of `fall` and stop block! */
 			int32_t extra = c.emit_simple_1byte(ds_op, 0, 0, 0, 0);
 			c.add_cyc((int32_t)c.f_cost + extra);
 			c.pc = fall;
 			sreg = dreg = alt = flag_b = 0;
 			insns++;
-			continue;
+			break; /* keep LOOP block minimal so R13==start_pc stays tiny & hot */
 		}
 
 		/* LINK #1..#4 (0x91..0x94) */
@@ -1377,6 +1414,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			}
 			if (!c.lines_fit(c.min_pc, (uint16_t)(c.pc + 2u)))
 			{
+				stopped_by_lines = true;
 				restore_clean();
 				break;
 			}
@@ -1444,6 +1482,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		{
 			if (!c.lines_fit(c.min_pc, (uint16_t)(c.pc + 3u)))
 			{
+				stopped_by_lines = true;
 				restore_clean();
 				break;
 			}
@@ -1548,7 +1587,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 
 	if (insns == 0 || c.e.overflow)
 	{
-		if (insns == 0)
+		if (insns == 0 && !stopped_by_lines)
 			return gsu_insert(tag, GSU_REJECT, 0);
 		return NULL;
 	}
