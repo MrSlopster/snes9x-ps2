@@ -166,6 +166,12 @@ static bool clut_valid = false;
 static bool extbg_valid = false;
 static int dc_brightness = -1;
 static bool hires_mask_valid = false;
+#ifdef _MIPS_ARCH_R5900
+uint16 S9xGSCGRAMDirty4 = 0xFFFFu;
+uint32 S9xGSCGRAMDirty2 = 0xFFFFFFFFu;
+uint8  S9xGSCGRAMDirty8 = 1u;
+uint32 S9xGSObjGen = 1u;
+#endif
 
 static void clut_small(int cbp, const uint16 *colours, unsigned n)
 {
@@ -218,8 +224,97 @@ static void clut_update(void)
 		any = true;
 	}
 
-	/* Usually nothing changed since the last band: one compare says so.
-	 * Entry 0 (backdrop) is transparent in every CLUT and drawn separately. */
+	/* Dirty-bitmask CLUT sync: REGISTER_2122 / S9xFixColourBrightness mark
+	 * only the palettes actually modified (skipping transparent index 0),
+	 * avoiding 49 memcmp() calls and unused 2bpp CLUT uploads per HDMA band. */
+	const uint32 uses2_mask = (PPU.BGMode == 0) ? 0xFFFFFFFFu :
+	                          (PPU.BGMode == 1 || PPU.BGMode == 4 || PPU.BGMode == 5) ? 0x000000FFu : 0u;
+	const bool uses8 = PPU.BGMode == 3 || PPU.BGMode == 4 || PPU.BGMode == 7;
+
+#ifdef _MIPS_ARCH_R5900
+	if (!clut_valid)
+	{
+		S9xGSCGRAMDirty4 = 0xFFFFu;
+		S9xGSCGRAMDirty2 = 0xFFFFFFFFu;
+		S9xGSCGRAMDirty8 = 1u;
+	}
+	uint32 d4 = S9xGSCGRAMDirty4;
+	uint32 d2 = S9xGSCGRAMDirty2 & uses2_mask;
+	bool d8 = uses8 && (S9xGSCGRAMDirty8 != 0);
+	if (!d4 && !d2 && !d8)
+	{
+		if (any)
+		{
+			u64 *p = ad(1);
+			AD(p, 0, GS_REG_TEXFLUSH);
+			stream_tex0 = ~0ull;
+		}
+		return;
+	}
+	ps2_gs_stats.clut_bands++;
+
+	if (d4)
+	{
+		S9xGSCGRAMDirty4 = 0;
+		while (d4)
+		{
+			unsigned p = (unsigned)__builtin_ctz(d4);
+			d4 &= d4 - 1u;
+			const uint16 *src = c + p * 16;
+			uint16 *dst = shadow4[p];
+			bool diff = !clut_valid;
+			if (!diff)
+			{
+				for (unsigned k = 1; k < 16; k++)
+					if (dst[k] != src[k]) { diff = true; break; }
+			}
+			if (diff)
+			{
+				memcpy(dst, src, sizeof(shadow4[p]));
+				clut_small((vram->clut[0] >> 6) + p, dst, 16);
+				ps2_gs_stats.clut4++;
+				any = true;
+			}
+		}
+	}
+
+	if (d2)
+	{
+		S9xGSCGRAMDirty2 &= ~uses2_mask;
+		while (d2)
+		{
+			unsigned g = (unsigned)__builtin_ctz(d2);
+			d2 &= d2 - 1u;
+			const uint16 *src = c + g * 4;
+			uint16 *dst = shadow2[g];
+			if (!clut_valid || dst[1] != src[1] || dst[2] != src[2] || dst[3] != src[3])
+			{
+				dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+				clut_small((vram->clut[2 + (g >> 4)] >> 6) + (g & 15), dst, 4);
+				ps2_gs_stats.clut2++;
+				any = true;
+			}
+		}
+	}
+
+	if (d8)
+	{
+		S9xGSCGRAMDirty8 = 0;
+		bool diff = !clut_valid;
+		if (!diff)
+		{
+			for (unsigned k = 1; k < 256; k++)
+				if (shadow8[k] != c[k]) { diff = true; break; }
+		}
+		if (diff)
+		{
+			memcpy(shadow8, c, sizeof(shadow8));
+			ps2_gs_stats.clut8++;
+			clut_256(vram->clut[1] >> 6, c);
+			any = true;
+		}
+	}
+#else
 	static uint16 last[256];
 	static int last_mode = -1;
 	if (clut_valid && last_mode == PPU.BGMode && !memcmp(last + 1, c + 1, 255 * sizeof(uint16)))
@@ -245,10 +340,8 @@ static void clut_update(void)
 			any = true;
 		}
 
-	/* 2bpp palettes are only reachable in modes 0, 1, 4 and 5; the first
-	 * 128 colours. */
 	for (unsigned g = 0; g < 32; g++)
-		if (!clut_valid || memcmp(shadow2[g] + 1, c + g * 4 + 1, 3 * sizeof(uint16)))
+		if ((uses2_mask & (1u << g)) && (!clut_valid || memcmp(shadow2[g] + 1, c + g * 4 + 1, 3 * sizeof(uint16))))
 		{
 			memcpy(shadow2[g], c + g * 4, sizeof(shadow2[g]));
 			clut_small((vram->clut[2 + (g >> 4)] >> 6) + (g & 15), shadow2[g], 4);
@@ -256,7 +349,6 @@ static void clut_update(void)
 			any = true;
 		}
 
-	const bool uses8 = PPU.BGMode == 3 || PPU.BGMode == 4 || PPU.BGMode == 7;
 	if (uses8 && (!clut_valid || memcmp(shadow8 + 1, c + 1, 255 * sizeof(uint16))))
 	{
 		memcpy(shadow8, c, sizeof(shadow8));
@@ -265,7 +357,8 @@ static void clut_update(void)
 		any = true;
 	}
 	else if (!uses8)
-		shadow8[1] ^= 0x8000; /* stale: upload when an 8bpp mode comes */
+		shadow8[1] ^= 0x8000;
+#endif
 
 	clut_valid = true;
 	if (any)
@@ -1176,31 +1269,55 @@ bool8 S9xGSDrawOBJS(int D)
 
 		if (__builtin_expect(fast_direct, 1))
 		{
-			static const uint8 obj_sh[8] = { 8, 8, 8, 16, 16, 32, 32, 32 };
-			static const uint8 obj_lh[8] = { 16, 32, 64, 32, 64, 64, 64, 32 };
-			const unsigned sz_idx = PPU.OBJSizeSelect & 7u;
-			const int SmallHeight = obj_sh[sz_idx];
-			const int LargeHeight = obj_lh[sz_idx];
+			struct GsVisObj { uint8 s, w, h, vp; int16 x; };
+			static GsVisObj vis_objs[128];
+			static unsigned vis_count = 0;
+			static uint32 vis_gen = 0;
+
+			if (vis_gen != S9xGSObjGen)
+			{
+				static const uint8 obj_sh[8] = { 8, 8, 8, 16, 16, 32, 32, 32 };
+				static const uint8 obj_lh[8] = { 16, 32, 64, 32, 64, 64, 64, 32 };
+				const unsigned sz_idx = PPU.OBJSizeSelect & 7u;
+				const uint8 SmallHeight = obj_sh[sz_idx];
+				const uint8 LargeHeight = obj_lh[sz_idx];
+				const uint8 FirstSprite = PPU.FirstSprite;
+				uint8 S = (FirstSprite - 1) & 0x7f;
+				unsigned vc = 0;
+				for (int cnt = 0; cnt < 128; cnt++, S = (S - 1) & 0x7f)
+				{
+					const int w_spr = GFX.OBJWidths[S];
+					const int X_raw = PPU.OBJ[S].HPos;
+					if (X_raw == -256 || X_raw <= -w_spr || X_raw >= 256)
+						continue;
+					vis_objs[vc].s = S;
+					vis_objs[vc].w = (uint8)w_spr;
+					vis_objs[vc].h = PPU.OBJ[S].Size ? LargeHeight : SmallHeight;
+					vis_objs[vc].vp = (uint8)(PPU.OBJ[S].VPos & 0xff);
+					vis_objs[vc].x = (int16)X_raw;
+					vc++;
+				}
+				vis_count = vc;
+				vis_gen = S9xGSObjGen;
+			}
+
 			const u64 base_tex0 = a.tex0;
 			const int clut0 = vram->clut[0] >> 6;
 			const unsigned rgb_c = !(dm & 1) ? 0u : 0x808080u;
 			const int band_y0 = (int)GFX.StartY;
 			const int band_y1 = (int)GFX.EndY;
-			const uint8 FirstSprite = PPU.FirstSprite;
-			uint8 S = (FirstSprite - 1) & 0x7f;
 			bool emitted_any = false;
 
-			for (int cnt = 0; cnt < 128; cnt++, S = (S - 1) & 0x7f)
+			for (unsigned vi = 0; vi < vis_count; vi++)
 			{
-				const int w_spr = GFX.OBJWidths[S];
-				const int X_raw = PPU.OBJ[S].HPos;
-				if (X_raw == -256 || X_raw <= -w_spr || X_raw >= 256)
-					continue;
+				const int X_raw = vis_objs[vi].x;
+				const int w_spr = vis_objs[vi].w;
 				if (X_raw >= c_right || X_raw + w_spr <= c_left)
 					continue;
 
-				const int h_spr = PPU.OBJ[S].Size ? LargeHeight : SmallHeight;
-				const int vp = PPU.OBJ[S].VPos & 0xff;
+				const int h_spr = vis_objs[vi].h;
+				const int vp = vis_objs[vi].vp;
+				const uint8 S = vis_objs[vi].s;
 				int seg_y0[2], seg_y1[2], seg_l0[2], nseg = 0;
 				if (vp + h_spr <= 256)
 				{

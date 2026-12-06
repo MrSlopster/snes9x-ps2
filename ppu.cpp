@@ -187,6 +187,14 @@ void S9xUpdateIRQPositions (bool initial)
 
 void S9xFixColourBrightness (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	extern uint16 S9xGSCGRAMDirty4;
+	extern uint32 S9xGSCGRAMDirty2;
+	extern uint8  S9xGSCGRAMDirty8;
+	S9xGSCGRAMDirty4 = 0xFFFFu;
+	S9xGSCGRAMDirty2 = 0xFFFFFFFFu;
+	S9xGSCGRAMDirty8 = 1u;
+#endif
 #ifdef _EE
 	uint8 *xb = mul_brightness[PPU.Brightness];
 	IPPU.XB = xb;
@@ -1998,6 +2006,16 @@ void S9xSoftResetPPU (void)
 	IPPU.XB = NULL;
 	for (int c = 0; c < 256; c++)
 		IPPU.ScreenColors[c] = c;
+#ifdef _MIPS_ARCH_R5900
+	{
+		extern uint16 S9xGSCGRAMDirty4;
+		extern uint32 S9xGSCGRAMDirty2;
+		extern uint8  S9xGSCGRAMDirty8;
+		S9xGSCGRAMDirty4 = 0xFFFFu;
+		S9xGSCGRAMDirty2 = 0xFFFFFFFFu;
+		S9xGSCGRAMDirty8 = 1u;
+	}
+#endif
 	IPPU.MaxBrightness = 0;
 	IPPU.RenderThisFrame = TRUE;
 	IPPU.RenderedScreenWidth = SNES_WIDTH;

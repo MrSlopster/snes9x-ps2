@@ -236,6 +236,14 @@ struct KindEntry
 };
 static KindEntry kind_cache[256];
 
+static inline bool eq_bytes(const uint8 *a, const uint8 *b, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++)
+		if (a[i] != b[i])
+			return false;
+	return true;
+}
+
 /* code: the len bytes from the branch target to the end of the branch.
  * (Code in ROM is what it was when the entry was made; only code in RAM
  * is compared.) */
@@ -245,7 +253,7 @@ static __attribute__((noinline, cold)) int loop_kind(uint16 target, uint16 after
 	KindEntry &e = kind_cache[(pbpc ^ (pbpc >> 8)) & 255];
 	if (e.kind && e.pbpc == pbpc && e.d == Registers.D.W && e.db == Registers.DB &&
 	    (e.kind == LOOP_IMPURE ||
-	     (e.p == Registers.P.W && e.len == len && (in_rom || !memcmp(e.code, code, len)))))
+	     (e.p == Registers.P.W && e.len == len && (in_rom || eq_bytes(e.code, code, len)))))
 		return e.kind;
 
 	int kind = classify_body(target, (uint16)(after_branch - 2));
@@ -475,7 +483,7 @@ static inline bool at_known_loop(void)
 	for (unsigned i = 0; i < known.nbytes; i++)
 		if (*known.byte_ptr[i] != known.byte_val[i])
 			return false;
-	return known.in_rom || memcmp(known.code_ptr, known.code, known.code_len) == 0;
+	return known.in_rom || eq_bytes(known.code_ptr, known.code, known.code_len);
 }
 
 /* Reset, ROM load, state load: nothing remembered applies any more. */
@@ -730,7 +738,7 @@ void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 	 * are now; code in RAM must have been decoded at the previous hit too
 	 * (it could otherwise have been something that rewrote itself). */
 	if (kind != LOOP_IMPURE && same_state(last, now) &&
-	    (in_rom || (last_kind == kind && last_len == len && !memcmp(last_code, code, len))))
+	    (in_rom || (last_kind == kind && last_len == len && eq_bytes(last_code, code, len))))
 	{
 		int32 c = now.cycles - last.cycles;
 		if (c > 0 && c <= 512)

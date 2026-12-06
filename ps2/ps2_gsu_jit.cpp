@@ -83,6 +83,15 @@ void ps2_gsu_plot_mode1(void);
 void ps2_gsu_plot_mode3(void);
 }
 
+static void ps2_gsu_cmode_recompute(void)
+{
+	if (GSU.vPlotOptionReg & PLOT_OBJECT)
+		GSU.vScreenHeight = 256;
+	else
+		GSU.vScreenHeight = GSU.vScreenRealHeight;
+	fx_computeScreenPointers();
+}
+
 /* ---- Block Cache (512 sets x 4 ways) & 256 KB Code Buffer ----------- */
 
 #define GSU_SETS        512
@@ -601,8 +610,20 @@ struct GsuCompileCtx
 			store_reg(R_S3, dreg);
 			return 0;
 
-		case 0x4e: /* COLOR (alt & 1 == 0 guaranteed here) */
+		case 0x4e: /* COLOR (alt & 1 == 0) / CMODE (alt & 1 == 1) */
 			load_reg(R_T0, sreg, cur_r15);
+			if (alt & 1)
+			{
+				e.lw(R_T1, (int)offsetof(FxRegs_s, vPlotOptionReg), R_S0);
+				e.xor_(R_T2, R_T0, R_T1);
+				e.andi(R_T2, R_T2, PLOT_OBJECT);
+				uint32_t *br_same = e.beq(R_T2, R_ZERO);
+				e.sw(R_T0, (int)offsetof(FxRegs_s, vPlotOptionReg), R_S0);
+				e.jal((const void *)ps2_gsu_cmode_recompute);
+				e.nop();
+				e.patch_br(br_same);
+				return 0;
+			}
 			emit_color_from(R_T0);
 			return 0;
 
@@ -1174,8 +1195,8 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			break;
 		}
 
-		/* Reject RPIX (0x4c + ALT1) and CMODE (0x4e + ALT1) - rare */
-		if ((op == 0x4c || op == 0x4e) && (alt & 1))
+		/* Reject RPIX (0x4c + ALT1) - rare (CMODE 0x4e + ALT1 is inlined) */
+		if (op == 0x4c && (alt & 1))
 		{
 			restore_clean();
 			break;
@@ -1803,7 +1824,8 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 	FlushCache(0);
 	FlushCache(2);
 
-	uint32_t meta = (min_line & 0xFFFu) | ((nlines & 0xFFu) << 12) | (((uint32_t)c.max_cyc & 0xFFFu) << 20);
+	uint32_t mc_meta = (c.max_cyc > 4095) ? 4095u : (uint32_t)c.max_cyc;
+	uint32_t meta = (min_line & 0xFFFu) | ((nlines & 0xFFu) << 12) | ((mc_meta & 0xFFFu) << 20);
 	return gsu_insert(tag, (void *)c.e.base, meta);
 }
 
@@ -1877,6 +1899,19 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	}
 	if (ent->code == GSU_REJECT)
 		return cycles;
+
+	uint32_t max_cyc = (ent->meta >> 20) & 0xFFFu;
+	if (budget - cycles <= max_cyc)
+		return cycles;
+	if (cached)
+	{
+		uint32_t min_line = ent->meta & 0xFFFu;
+		uint32_t nlines = (ent->meta >> 12) & 0xFFu;
+		uint32_t off = (min_line - (GSU.vCacheBaseReg >> 4)) & 0xFFFu;
+		uint32_t mask = (1u << nlines) - 1u;
+		if (off > (32u - nlines) || ((GSU.vCacheMask >> off) & mask) != mask)
+			return cycles;
+	}
 
 	GsuEnterArgs args;
 	args.gsu = &GSU;

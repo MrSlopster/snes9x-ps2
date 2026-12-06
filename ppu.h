@@ -596,6 +596,18 @@ static inline void REGISTER_2122 (uint8 Byte)
 			IPPU.Blue[PPU.CGADD] = IPPU.XB[(Byte >> 2) & 0x1f];
 			IPPU.Green[PPU.CGADD] = IPPU.XB[(PPU.CGDATA[PPU.CGADD] >> 5) & 0x1f];
 			IPPU.ScreenColors[PPU.CGADD] = (uint16) BUILD_PIXEL(IPPU.Red[PPU.CGADD], IPPU.Green[PPU.CGADD], IPPU.Blue[PPU.CGADD]);
+		#ifdef _MIPS_ARCH_R5900
+			{
+				extern uint16 S9xGSCGRAMDirty4;
+				extern uint32 S9xGSCGRAMDirty2;
+				extern uint8  S9xGSCGRAMDirty8;
+				uint32 a = PPU.CGADD;
+				S9xGSCGRAMDirty4 |= (uint16) (1u << (a >> 4));
+				if (a < 128u)
+					S9xGSCGRAMDirty2 |= (1u << (a >> 2));
+				S9xGSCGRAMDirty8 = 1u;
+			}
+		#endif
 		}
 
 		PPU.CGADD++;

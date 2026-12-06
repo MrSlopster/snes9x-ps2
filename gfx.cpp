@@ -626,6 +626,10 @@ void S9xUpdateScreen (void)
 
 static void SetupOBJ (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	extern uint32 S9xGSObjGen;
+	S9xGSObjGen++;
+#endif
 	int	SmallWidth, SmallHeight, LargeWidth, LargeHeight;
 
 	switch (PPU.OBJSizeSelect)
