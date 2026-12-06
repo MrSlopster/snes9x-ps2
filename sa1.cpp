@@ -7,7 +7,11 @@
 #include "snes9x.h"
 #include "memmap.h"
 
+#ifndef _MIPS_ARCH_R5900 /* PS2: lives in scratchpad RAM, see ps2/Makefile */
 uint8	SA1OpenBus;
+#else
+struct SOpcodes *ee_sa1_spad_src = NULL;
+#endif
 
 static void S9xSA1SetBWRAMMemMap (uint8);
 static void S9xSetSA1MemMap (uint32, uint8);
@@ -70,16 +74,25 @@ void S9xSA1Init (void)
 
 	S9xSA1SetPCBase(SA1Registers.PBPC);
 
+#ifdef _MIPS_ARCH_R5900
+	ee_sa1_spad_src = NULL;
+#endif
 	S9xSA1UnpackStatus();
 	S9xSA1FixCycles();
 
 	SA1.BWRAM = Memory.SRAM;
 
 	CPU.IRQExternal = FALSE;
+#ifdef _EE
+	S9xSA1IdleReset();
+#endif
 }
 
 static void S9xSA1SetBWRAMMemMap (uint8 val)
 {
+#ifdef _EE
+	S9xSA1IdleReset();
+#endif
 	if (val & 0x80)
 	{
 		for (int c = 0; c < 0x400; c += 16)
@@ -112,11 +125,17 @@ void S9xSA1PostLoadState (void)
 	SA1.ShiftedDB = (uint32) SA1Registers.DB << 16;
 
 	S9xSA1SetPCBase(SA1Registers.PBPC);
+#ifdef _MIPS_ARCH_R5900
+	ee_sa1_spad_src = NULL;
+#endif
 	S9xSA1UnpackStatus();
 	S9xSA1FixCycles();
 	SA1.VirtualBitmapFormat = (Memory.FillRAM[0x223f] & 0x80) ? 2 : 4;
 	Memory.BWRAM = Memory.SRAM + (Memory.FillRAM[0x2224] & 0x1f) * 0x2000;
 	S9xSA1SetBWRAMMemMap(Memory.FillRAM[0x2225]);
+#ifdef _EE
+	S9xSA1IdleReset();
+#endif
 #if 0
 	S9xSetSA1(Memory.FillRAM[0x2220], 0x2220);
 	S9xSetSA1(Memory.FillRAM[0x2221], 0x2221);
@@ -127,6 +146,9 @@ void S9xSA1PostLoadState (void)
 
 static void S9xSetSA1MemMap (uint32 which1, uint8 map)
 {
+#ifdef _EE
+	S9xSA1IdleReset();
+#endif
 	int	start  = which1 * 0x100 + 0xc00;
 	int	start2 = which1 * 0x200;
 
@@ -810,6 +832,21 @@ uint8 S9xSA1GetByte (uint32 address)
 
 uint16 S9xSA1GetWord (uint32 address, s9xwrap_t w)
 {
+#ifdef _EE
+	if ((address & MEMMAP_MASK) != MEMMAP_MASK &&
+	    (w == WRAP_NONE || (w == WRAP_BANK ? (address & 0xffff) != 0xffff : (address & 0xff) != 0xff)))
+	{
+		uint8	*GetAddress = SA1.Map[(address & 0xffffff) >> MEMMAP_SHIFT];
+		if (GetAddress >= (uint8 *) CMemory::MAP_LAST)
+		{
+			const uint8	*p = GetAddress + (address & 0xffff);
+			uint8		lo = p[0];
+			SA1OpenBus = lo;
+			SA1.Cycles += SA1.MemSpeedx2;
+			return (lo | ((uint16) p[1] << 8));
+		}
+	}
+#endif
 	PC_t	a;
 
 	SA1OpenBus = S9xSA1GetByte(address);
@@ -899,6 +936,20 @@ void S9xSA1SetByte (uint8 byte, uint32 address)
 
 void S9xSA1SetWord (uint16 Word, uint32 address, enum s9xwrap_t w, enum s9xwriteorder_t o)
 {
+#ifdef _EE
+	if ((address & MEMMAP_MASK) != MEMMAP_MASK &&
+	    (w == WRAP_NONE || (w == WRAP_BANK ? (address & 0xffff) != 0xffff : (address & 0xff) != 0xff)))
+	{
+		uint8	*SetAddress = SA1.WriteMap[(address & 0xffffff) >> MEMMAP_SHIFT];
+		if (SetAddress >= (uint8 *) CMemory::MAP_LAST)
+		{
+			uint8	*p = SetAddress + (address & 0xffff);
+			p[0] = (uint8) Word;
+			p[1] = (uint8) (Word >> 8);
+			return;
+		}
+	}
+#endif
 	PC_t	a;
 
 	if (!o)
@@ -930,6 +981,10 @@ void S9xSA1SetWord (uint16 Word, uint32 address, enum s9xwrap_t w, enum s9xwrite
 
 void S9xSA1SetPCBase (uint32 address)
 {
+#ifdef _EE
+	extern uint8 S9xSA1IdleLoopLive;
+	S9xSA1IdleLoopLive = 0;
+#endif
 	SA1Registers.PBPC = address & 0xffffff;
 	SA1.ShiftedPB = address & 0xff0000;
 

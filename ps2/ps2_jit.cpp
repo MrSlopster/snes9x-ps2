@@ -750,7 +750,9 @@ struct JitCtx
 					    ((uint32)rom_block[(uint16)(pos + 3)] << 16);
 				uint8 *mp = Memory.Map[(la & 0xFFFFFFu) >> MEMMAP_SHIFT];
 				bool ok_op = (mp >= (uint8 *)CMemory::MAP_LAST) ||
-					     (mp == (uint8 *)CMemory::MAP_PPU && (la & 0xFFC0u) == 0x2140u);
+					     (mp == (uint8 *)CMemory::MAP_PPU && (la & 0xFFC0u) == 0x2140u) ||
+					     (Settings.SuperFX && mp == (uint8 *)CMemory::MAP_PPU &&
+					      (la & 0xFFFFu) >= 0x3000u && (la & 0xFFFFu) <= 0x32FFu && (la & 0xFFFFu) != 0x3031u);
 				if (!ok_op)
 					return false;
 				break;

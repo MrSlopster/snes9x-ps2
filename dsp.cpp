@@ -40,6 +40,19 @@ uint8 S9xGetDSP (uint16 address)
 	}
 #endif
 
+#ifdef _EE
+	if (__builtin_expect(GetDSP == &DSP1GetByte, 1))
+	{
+		if (address < DSP0.boundary && DSP1.out_count > 1)
+		{
+			uint8 t = DSP1.output[DSP1.out_index++];
+			DSP1.out_count--;
+			DSP1.waiting4command = TRUE;
+			return (t);
+		}
+		return (DSP1GetByte(address));
+	}
+#endif
 	return ((*GetDSP)(address));
 }
 
@@ -54,5 +67,12 @@ void S9xSetDSP (uint8 byte, uint16 address)
 	}
 #endif
 
+#ifdef _EE
+	if (__builtin_expect(SetDSP == &DSP1SetByte, 1))
+	{
+		DSP1SetByte(byte, address);
+		return;
+	}
+#endif
 	(*SetDSP)(byte, address);
 }

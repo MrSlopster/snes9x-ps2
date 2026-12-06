@@ -46,7 +46,9 @@ struct SDSP2			DSP2;
 struct SDSP3			DSP3;
 struct SDSP4			DSP4;
 struct SSA1				SA1;
+#ifndef _MIPS_ARCH_R5900 /* PS2: lives in scratchpad RAM, see ps2/Makefile */
 struct SSA1Registers	SA1Registers;
+#endif
 struct FxRegs_s			GSU;
 struct FxInfo_s			SuperFX;
 struct SST010			ST010;

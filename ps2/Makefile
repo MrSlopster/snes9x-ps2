@@ -24,7 +24,8 @@ EE_LDFLAGS += -L$(PS2SDK)/ports/lib
 # startup and static_asserts the sizes against this layout.
 EE_LDFLAGS += -Wl,--defsym,Registers=0x70000000 -Wl,--defsym,ICPU=0x70000020 \
 	-Wl,--defsym,CPU=0x70000040 -Wl,--defsym,Timings=0x70000090 \
-	-Wl,--defsym,OpenBus=0x700000e0
+	-Wl,--defsym,OpenBus=0x700000e0 -Wl,--defsym,SA1Registers=0x700000e4 \
+	-Wl,--defsym,SA1OpenBus=0x700000f8 -Wl,--defsym,S9xSA1IdleLoopLive=0x700000f9
 
 # Profiler hooks on core functions (ps2_prof.cpp), mangled C++ names.
 # Stay below 0x01ee8000: ps2link keeps its EE part in the top 1.1 MB of

@@ -3317,6 +3317,10 @@ static void OpCB (void)
 	SA1.WaitingForInterrupt = TRUE;
 	Registers.PCw--;
 	AddCycles(TWO_CYCLES);
+#ifdef _EE
+	extern void S9xSA1FastWait (void);
+	S9xSA1FastWait();
+#endif
 #else
 	CPU.WaitingForInterrupt = TRUE;
 

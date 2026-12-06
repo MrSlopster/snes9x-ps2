@@ -19,6 +19,28 @@
 
 static inline void S9xReschedule (void);
 
+#ifdef _EE
+static __attribute__((noinline)) void ee_cpu_wai_step (bool sa1)
+{
+	int32 limit = CPU.NextEvent;
+	if (Timings.NextIRQTimer < limit)
+		limit = Timings.NextIRQTimer;
+	if (CPU.NMIPending && Timings.NMITriggerPos < limit)
+		limit = Timings.NMITriggerPos;
+	int32 k = (limit - CPU.Cycles - 1) / ONE_CYCLE;
+	if (k > 0 && (!sa1 || S9xSA1CanBatchWait()))
+	{
+		if (sa1 && k > 64)
+			k = 64;
+		CPU.Cycles += k * ONE_CYCLE;
+		return;
+	}
+	CPU.Cycles += ONE_CYCLE;
+	while (CPU.Cycles >= CPU.NextEvent)
+		S9xDoHEventProcessing();
+}
+#endif
+
 void S9xMainLoop (void)
 {
 	#define CHECK_FOR_IRQ_CHANGE() \
@@ -165,9 +187,21 @@ void S9xMainLoop (void)
 		}
 		if (CPU.WaitingForInterrupt)
 		{
+#ifdef _EE
+			extern uint8 S9xSA1IdleLoopLive;
+			if (!sa1 || SA1.WaitingForInterrupt || S9xSA1IdleLoopLive)
+				ee_cpu_wai_step(sa1);
+			else
+			{
+				CPU.Cycles += ONE_CYCLE;
+				while (CPU.Cycles >= CPU.NextEvent)
+					S9xDoHEventProcessing();
+			}
+#else
 			CPU.Cycles += ONE_CYCLE;
 			while (CPU.Cycles >= CPU.NextEvent)
 				S9xDoHEventProcessing();
+#endif
 		}
 		else
 		{

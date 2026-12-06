@@ -61,6 +61,24 @@ static bool direct(uint32 address)
 	return Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT] >= (uint8 *)CMemory::MAP_LAST;
 }
 
+/* SuperFX $3000-$32ff except $3031 (which clears IRQExternal and bit 7):
+ * pure read of Memory.FillRAM[address & 0xffff]. GSU only runs at
+ * HC_HCOUNTER_MAX_EVENT (where skips stop) or on CPU writes. */
+static bool sfx_pure_reg(uint32 address)
+{
+	if (!Settings.SuperFX)
+		return false;
+	if (Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT] != (uint8 *)CMemory::MAP_PPU)
+		return false;
+	uint16 r = (uint16)(address & 0xffff);
+	return r >= 0x3000 && r <= 0x32ff && r != 0x3031;
+}
+
+static bool pure_byte(uint32 address)
+{
+	return direct(address) || sfx_pure_reg(address);
+}
+
 /* $2140-$217f in a bank that maps the PPU/APU registers: an APU port. */
 static bool apu_port(uint32 address)
 {
@@ -68,12 +86,26 @@ static bool apu_port(uint32 address)
 	       (address & 0xffc0) == 0x2140;
 }
 
-/* Operand is plain memory, or (counted) an APU port read. */
-static bool operand_ok(uint32 address, int *port_reads)
+static bool op_is_8bit(uint8 op)
 {
-	if (direct(address))
+	switch (op)
+	{
+	case 0xA2: case 0xA0: case 0xE0: case 0xC0:
+	case 0xA6: case 0xA4: case 0xE4: case 0xC4:
+	case 0xAE: case 0xAC: case 0xEC: case 0xCC:
+		return CheckIndex() != 0;
+	default:
+		return CheckMemory() != 0;
+	}
+}
+
+/* Operand is plain/pure memory, or (counted) an APU port read. */
+static bool operand_ok(uint8 op, uint32 a0, uint32 a1, int *port_reads)
+{
+	bool b8 = op_is_8bit(op);
+	if (pure_byte(a0) && (b8 || pure_byte(a1)))
 		return true;
-	if (apu_port(address))
+	if (apu_port(a0) && (b8 || apu_port(a1)))
 	{
 		(*port_reads)++;
 		return true;
@@ -121,7 +153,7 @@ enum
 };
 
 /* Body = [target, branch_start) in bank PB. */
-static int classify_body(uint16 target, uint16 branch_start)
+static __attribute__((noinline, cold)) int classify_body(uint16 target, uint16 branch_start)
 {
 	int port_reads = 0;
 	uint32 pb = ICPU.ShiftedPB;
@@ -142,19 +174,36 @@ static int classify_body(uint16 target, uint16 branch_start)
 		switch (mode)
 		{
 		case DP:
-			if (!peek(pb | (uint16)(pos + 1), &b1) || !direct((Registers.D.W + b1) & 0xffff))
+		{
+			if (!peek(pb | (uint16)(pos + 1), &b1))
+				return LOOP_IMPURE;
+			uint32 a0 = (Registers.D.W + b1) & 0xffff;
+			if (!direct(a0) || (!op_is_8bit(op) && !direct((a0 + 1) & 0xffff)))
 				return LOOP_IMPURE;
 			break;
+		}
 		case ABS:
-			if (!peek(pb | (uint16)(pos + 1), &b1) || !peek(pb | (uint16)(pos + 2), &b2) ||
-			    !operand_ok(ICPU.ShiftedDB | (b1 | (b2 << 8)), &port_reads))
+		{
+			if (!peek(pb | (uint16)(pos + 1), &b1) || !peek(pb | (uint16)(pos + 2), &b2))
+				return LOOP_IMPURE;
+			uint16 off = (uint16)(b1 | (b2 << 8));
+			if (!op_is_8bit(op) && off == 0xffff)
+				return LOOP_IMPURE;
+			uint32 a0 = ICPU.ShiftedDB | off;
+			if (!operand_ok(op, a0, a0 + 1, &port_reads))
 				return LOOP_IMPURE;
 			break;
+		}
 		case LONG:
+		{
 			if (!peek(pb | (uint16)(pos + 1), &b1) || !peek(pb | (uint16)(pos + 2), &b2) ||
-			    !peek(pb | (uint16)(pos + 3), &b3) || !operand_ok(b1 | (b2 << 8) | (b3 << 16), &port_reads))
+			    !peek(pb | (uint16)(pos + 3), &b3))
+				return LOOP_IMPURE;
+			uint32 a0 = b1 | (b2 << 8) | (b3 << 16);
+			if (!operand_ok(op, a0, (a0 + 1) & 0xffffff, &port_reads))
 				return LOOP_IMPURE;
 			break;
+		}
 		default:
 			break;
 		}
@@ -186,7 +235,7 @@ static KindEntry kind_cache[256];
 /* code: the len bytes from the branch target to the end of the branch.
  * (Code in ROM is what it was when the entry was made; only code in RAM
  * is compared.) */
-static int loop_kind(uint16 target, uint16 after_branch, const uint8 *code, unsigned len, bool in_rom)
+static __attribute__((noinline, cold)) int loop_kind(uint16 target, uint16 after_branch, const uint8 *code, unsigned len, bool in_rom)
 {
 	uint32 pbpc = Registers.PBPC;
 	KindEntry &e = kind_cache[(pbpc ^ (pbpc >> 8)) & 255];
@@ -221,7 +270,7 @@ struct LoopState
 
 /* The previous hit of the hook: its state, and, if the loop body was
  * decoded there, the verdict and (for code in RAM) the code itself. */
-static LoopState last;
+static LoopState last __attribute__((aligned(64)));
 static uint8 last_kind; /* 0: not decoded */
 static uint8 last_len;
 static uint8 last_code[16];
@@ -304,7 +353,7 @@ struct KnownLoop
 	const uint8 *byte_ptr[12];
 	uint8 byte_val[12];
 };
-static KnownLoop known;
+static KnownLoop known __attribute__((aligned(64)));
 
 static const uint8 *direct_ptr(uint32 address)
 {
@@ -312,9 +361,19 @@ static const uint8 *direct_ptr(uint32 address)
 	return p >= (uint8 *)CMemory::MAP_LAST ? p + (address & 0xffff) : NULL;
 }
 
+static const uint8 *pure_ptr(uint32 address)
+{
+	const uint8 *p = direct_ptr(address);
+	if (p)
+		return p;
+	if (sfx_pure_reg(address))
+		return &Memory.FillRAM[address & 0xffff];
+	return NULL;
+}
+
 /* Record a proven LOOP_PURE body. Anything unusual simply leaves no
  * record (the loop is then proven again each time, as before). */
-static void remember_loop(uint16 target, uint16 after_branch, const LoopState &state, int32 c)
+static __attribute__((noinline, cold)) void remember_loop(uint16 target, uint16 after_branch, const LoopState &state, int32 c)
 {
 	known.valid = false;
 	if (CheckEmulation())
@@ -356,13 +415,26 @@ static void remember_loop(uint16 target, uint16 after_branch, const LoopState &s
 		default:
 			return;
 		}
-		const uint8 *p0 = direct_ptr(a0), *p1 = direct_ptr(a1);
-		if (!p0 || !p1 || n + 2 > sizeof(known.byte_val))
+		const uint8 *p0 = pure_ptr(a0);
+		if (!p0)
 			return;
-		known.byte_ptr[n] = p0;
-		known.byte_val[n++] = *p0;
-		known.byte_ptr[n] = p1;
-		known.byte_val[n++] = *p1;
+		if (op_is_8bit(op))
+		{
+			if (n + 1 > sizeof(known.byte_val))
+				return;
+			known.byte_ptr[n] = p0;
+			known.byte_val[n++] = *p0;
+		}
+		else
+		{
+			const uint8 *p1 = pure_ptr(a1);
+			if (!p1 || n + 2 > sizeof(known.byte_val))
+				return;
+			known.byte_ptr[n] = p0;
+			known.byte_val[n++] = *p0;
+			known.byte_ptr[n] = p1;
+			known.byte_val[n++] = *p1;
+		}
 		pos += ICPU.S9xOpLengths[op];
 	}
 
@@ -412,6 +484,12 @@ void S9xIdleLoopReset(void)
 #ifdef _MIPS_ARCH_R5900
 	extern void ps2_jit_full_reset(void);
 	ps2_jit_full_reset();
+	if (Settings.SA1)
+	{
+		extern struct SOpcodes *ee_sa1_spad_src;
+		ee_sa1_spad_src = NULL;
+		S9xSA1FixCycles();
+	}
 #endif
 #ifdef ORACLE_IDLE_STATS
 	extern void ps2_idle_shadow_reset(void);
@@ -554,7 +632,7 @@ static bool crossing_is_inert(int32 c, int32 *end)
 
 void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 {
-	if (!ps2_idle_enabled || Settings.SA1 || Settings.SuperFX)
+	if (!ps2_idle_enabled || Settings.SA1)
 		return;
 #ifdef ORACLE_IDLE_STATS
 	if (SHADOW && shadow_verify())

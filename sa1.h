@@ -36,7 +36,15 @@ struct SSA1
 	uint8	*PCBase;
 	bool8	WaitingForInterrupt;
 
+#ifdef _EE
+	/* Separate SA1 header from Map[] and Map[] from WriteMap[] by 3 cache
+	 * lines so Map[b] and WriteMap[b] never collide in R5900's 2-way 8 KB D$. */
+	uint8	_pad_hdr[64];
+#endif
 	uint8	*Map[MEMMAP_NUM_BLOCKS];
+#ifdef _EE
+	uint8	_pad_map[192];
+#endif
 	uint8	*WriteMap[MEMMAP_NUM_BLOCKS];
 	uint8	*BWRAM;
 
@@ -96,6 +104,10 @@ void S9xSetSA1 (uint8, uint32);
 void S9xSA1Init (void);
 void S9xSA1MainLoop (void);
 void S9xSA1PostLoadState (void);
+#ifdef _EE
+void S9xSA1IdleReset (void);
+bool8 S9xSA1CanBatchWait (void);
+#endif
 
 static inline void S9xSA1UnpackStatus (void)
 {
@@ -145,6 +157,20 @@ static inline void S9xSA1FixCycles (void)
 			SA1.S9xOpLengths = S9xOpLengthsM0X0;
 		}
 	}
+#ifdef _MIPS_ARCH_R5900
+	/* 65816 JIT is inactive on SA-1 cartridges, so 0x70001900..0x70001CFF
+	 * (1 KB of 1-cycle zero-miss EE Scratchpad) holds the active SA-1 opcode table. */
+	if (Settings.SA1)
+	{
+		extern struct SOpcodes *ee_sa1_spad_src;
+		if (ee_sa1_spad_src != SA1.S9xOpcodes)
+		{
+			ee_sa1_spad_src = SA1.S9xOpcodes;
+			memcpy((void *) 0x70001900, SA1.S9xOpcodes, 0x400);
+		}
+		SA1.S9xOpcodes = (struct SOpcodes *) 0x70001900;
+	}
+#endif
 }
 
 #endif

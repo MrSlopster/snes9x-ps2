@@ -96,6 +96,14 @@ static void Op##OP (void) \
 mOPC(OP, Memory, ADDR, WRAP, FUNC)
 
 #ifdef _EE
+#ifdef SA1_OPCODES
+void S9xSA1IdleLoopCheck (uint16 target, uint16 after_branch);
+extern uint8 S9xSA1IdleLoopLive;
+#define IDLE_LOOP_HOOK(target, after) \
+	if ((uint16) ((after) - (target)) <= 12 && (target) < (after)) \
+		S9xSA1IdleLoopCheck((target), (after))
+#define IDLE_LOOP_BREAK() S9xSA1IdleLoopLive = 0
+#else
 /* PS2 port: exact idle-loop skipping (ps2/ps2_idle.cpp). Called for a
  * taken branch back by at most 12 bytes within the same code block,
  * before PC moves to the target. */
@@ -106,6 +114,7 @@ void S9xIdleLoopCheck (uint16 target, uint16 after_branch);
 /* A branch that is not taken ends the chain of consecutive loop passes. */
 extern uint8 S9xIdleLoopLive;
 #define IDLE_LOOP_BREAK() S9xIdleLoopLive = 0
+#endif
 #else
 #define IDLE_LOOP_HOOK(target, after)
 #define IDLE_LOOP_BREAK()

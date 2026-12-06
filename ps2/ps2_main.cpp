@@ -474,6 +474,7 @@ static_assert(sizeof(Registers) <= 0x20, "Registers overflows its scratchpad slo
 static_assert(sizeof(ICPU) <= 0x20, "ICPU overflows its scratchpad slot");
 static_assert(sizeof(CPU) <= 0x50, "CPU overflows its scratchpad slot");
 static_assert(sizeof(Timings) <= 0x50, "Timings overflows its scratchpad slot");
+static_assert(sizeof(SA1Registers) <= 0x14, "SA1Registers overflows its scratchpad slot");
 
 int main(int argc, char **argv)
 {

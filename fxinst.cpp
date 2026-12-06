@@ -706,6 +706,10 @@ static void fx_ldb_r11 (void)
 	FX_LDB(11);
 }
 
+#ifdef _EE
+static const uint16 ee_plot_pmask[4] = { 0x0000, 0x00ff, 0xff00, 0xffff };
+#endif
+
 // 4c - plot - plot pixel with R1, R2 as x, y and the color register as the color
 static void fx_plot_2bit (void)
 {
@@ -733,6 +737,12 @@ static void fx_plot_2bit (void)
 		c = (uint8) GSU.vColorReg;
 
 	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
+#ifdef _EE
+	(void) v;
+	uint16	*a16 = (uint16 *) a;
+	uint32	m = 0x8080u >> (x & 7);
+	a16[0] = (uint16) ((a16[0] & ~m) | (m & ee_plot_pmask[c & 3]));
+#else
 	v = 128 >> (x & 7);
 
 	if (c & 0x01)
@@ -744,6 +754,7 @@ static void fx_plot_2bit (void)
 		a[1] |=  v;
 	else
 		a[1] &= ~v;
+#endif
 }
 
 // 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y
@@ -799,6 +810,13 @@ static void fx_plot_4bit (void)
 		c = (uint8) GSU.vColorReg;
 
 	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
+#ifdef _EE
+	(void) v;
+	uint16	*a16 = (uint16 *) a;
+	uint32	m = 0x8080u >> (x & 7);
+	a16[0] = (uint16) ((a16[0] & ~m) | (m & ee_plot_pmask[c & 3]));
+	a16[8] = (uint16) ((a16[8] & ~m) | (m & ee_plot_pmask[(c >> 2) & 3]));
+#else
 	v = 128 >> (x & 7);
 
 	if (c & 0x01)
@@ -820,6 +838,7 @@ static void fx_plot_4bit (void)
 		a[0x11] |=  v;
 	else
 		a[0x11] &= ~v;
+#endif
 }
 
 // 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y
@@ -875,6 +894,15 @@ static void fx_plot_8bit (void)
     }
 
 	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
+#ifdef _EE
+	(void) v;
+	uint16	*a16 = (uint16 *) a;
+	uint32	m = 0x8080u >> (x & 7);
+	a16[0]  = (uint16) ((a16[0]  & ~m) | (m & ee_plot_pmask[c & 3]));
+	a16[8]  = (uint16) ((a16[8]  & ~m) | (m & ee_plot_pmask[(c >> 2) & 3]));
+	a16[16] = (uint16) ((a16[16] & ~m) | (m & ee_plot_pmask[(c >> 4) & 3]));
+	a16[24] = (uint16) ((a16[24] & ~m) | (m & ee_plot_pmask[(c >> 6) & 3]));
+#else
 	v = 128 >> (x & 7);
 
 	if (c & 0x01)
@@ -916,6 +944,7 @@ static void fx_plot_8bit (void)
 		a[0x31] |=  v;
 	else
 		a[0x31] &= ~v;
+#endif
 }
 
 // 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y
@@ -3987,10 +4016,845 @@ static void fx_sm_r15 (void)
 
 // GSU executions functions
 
+#ifdef _EE
+/* Compact register-carried GSU interpreter for the R5900 (16 KB I$, 8 KB D$).
+ * Parameterizes the 16-way register/immediate opcode families instead of
+ * dispatching through 450 indirect function pointers (~50 KB), keeping the
+ * entire loop under ~4 KB in I-cache with pipe/status/flags/sreg/dreg in GPRs. */
+static __attribute__((noinline)) void ee_fx_run (uint32 budget)
+{
+	uint32	* const reg = GSU.avReg;
+	uint32	sreg = (uint32) (GSU.pvSreg - GSU.avReg);
+	uint32	dreg = (uint32) (GSU.pvDreg - GSU.avReg);
+	uint32	status = GSU.vStatusReg;
+	uint32	pipe = GSU.vPipe;
+	uint32	cycles = 0;
+	uint32	sign = GSU.vSign;
+	uint32	zero = GSU.vZero;
+	uint32	carry = GSU.vCarry;
+	int32	ov = GSU.vOverflow;
+	uint8	*prg_bank = GSU.pvPrgBank;
+	uint8	*rom_bank = GSU.pvRomBank;
+	uint8	*ram_bank = GSU.pvRamBank;
+	uint32	cbr = GSU.vCacheBaseReg;
+	uint32	cache_mask = GSU.vCacheMask;
+	uint8	cache_active = GSU.bCacheActive;
+	const uint32	cost_cache = GSU.vCostCache;
+	const uint32	cost_mem = GSU.vCostMem;
+
+	#define EE_FETCHPIPE() do { \
+		uint32 _pc = USEX16(reg[15]); \
+		pipe = prg_bank[_pc]; \
+		uint32 _fca = USEX16(_pc - cbr); \
+		if (cache_active && _fca < 512) { \
+			uint32 _flb = 1u << (_fca >> 4); \
+			if (__builtin_expect(!(cache_mask & _flb), 0)) { \
+				cache_mask |= _flb; \
+				cycles += cost_mem << 4; \
+			} \
+			cycles += cost_cache; \
+		} else { \
+			cycles += cost_mem; \
+		} \
+	} while (0)
+
+	#define EE_CLRFLAGS() do { \
+		status &= ~(FLG_ALT1 | FLG_ALT2 | FLG_B); \
+		sreg = dreg = 0; \
+	} while (0)
+
+	#define EE_READR14() do { \
+		GSU.vRomBuffer = rom_bank[USEX16(reg[14])]; \
+	} while (0)
+
+	#define EE_TESTR14() do { \
+		if (__builtin_expect(dreg == 14, 0)) \
+			EE_READR14(); \
+	} while (0)
+
+	#define EE_BRA_COND(cond) do { \
+		uint8 _disp = (uint8) pipe; \
+		reg[15]++; \
+		EE_FETCHPIPE(); \
+		if (cond) \
+			reg[15] += SEX8(_disp); \
+		else \
+			reg[15]++; \
+	} while (0)
+
+	while ((status & FLG_G) && cycles < budget)
+	{
+		uint32	op = pipe;
+		EE_FETCHPIPE();
+		uint32	n = op & 0x0f;
+
+		switch (op)
+		{
+		case 0x00: /* STOP */
+			status &= ~FLG_G;
+			GSU.vCounter = 0;
+			GSU.vInstCount = 0;
+			if (!(GSU.pvRegisters[GSU_CFGR] & 0x80))
+				status |= FLG_IRQ;
+			GSU.vPlotOptionReg = 0;
+			pipe = 1;
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+
+		case 0x01: /* NOP */
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+
+		case 0x02: /* CACHE */
+		{
+			uint32 c = reg[15] & 0xfff0;
+			if (cbr != c || !cache_active)
+			{
+				GSU.vCacheMask = cache_mask;
+				fx_flushCache();
+				cbr = GSU.vCacheBaseReg = c;
+				cache_active = GSU.bCacheActive = TRUE;
+				cache_mask = GSU.vCacheMask;
+			}
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+		}
+
+		case 0x03: /* LSR */
+		{
+			uint32 sv = reg[sreg];
+			carry = sv & 1;
+			uint32 v = USEX16(sv) >> 1;
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x04: /* ROL */
+		{
+			uint32 sv = reg[sreg];
+			uint32 v = USEX16((sv << 1) + carry);
+			carry = (sv >> 15) & 1;
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x05: /* BRA */
+		{
+			uint8 disp = (uint8) pipe;
+			reg[15]++;
+			EE_FETCHPIPE();
+			reg[15] += SEX8(disp);
+			break;
+		}
+
+		case 0x06: /* BGE */
+			EE_BRA_COND(((sign & 0x8000) != 0) == (ov >= 0x8000 || ov < -0x8000));
+			break;
+
+		case 0x07: /* BLT */
+			EE_BRA_COND(((sign & 0x8000) != 0) != (ov >= 0x8000 || ov < -0x8000));
+			break;
+
+		case 0x08: /* BNE */
+			EE_BRA_COND(USEX16(zero) != 0);
+			break;
+
+		case 0x09: /* BEQ */
+			EE_BRA_COND(USEX16(zero) == 0);
+			break;
+
+		case 0x0a: /* BPL */
+			EE_BRA_COND(!(sign & 0x8000));
+			break;
+
+		case 0x0b: /* BMI */
+			EE_BRA_COND((sign & 0x8000) != 0);
+			break;
+
+		case 0x0c: /* BCC */
+			EE_BRA_COND(!(carry & 1));
+			break;
+
+		case 0x0d: /* BCS */
+			EE_BRA_COND((carry & 1) != 0);
+			break;
+
+		case 0x0e: /* BVC */
+			EE_BRA_COND(!(ov >= 0x8000 || ov < -0x8000));
+			break;
+
+		case 0x0f: /* BVS */
+			EE_BRA_COND(ov >= 0x8000 || ov < -0x8000);
+			break;
+
+		case 0x10 ... 0x1f: /* TO Rn / MOVE Rn */
+			if (status & FLG_B)
+			{
+				reg[n] = reg[sreg];
+				EE_CLRFLAGS();
+				if (n == 14)
+					EE_READR14();
+				if (n != 15)
+					reg[15]++;
+			}
+			else
+			{
+				dreg = n;
+				reg[15]++;
+			}
+			break;
+
+		case 0x20 ... 0x2f: /* WITH Rn */
+			status |= FLG_B;
+			sreg = dreg = n;
+			reg[15]++;
+			break;
+
+		case 0x30 ... 0x3b: /* STW / STB (Rn) */
+		{
+			uint32 adr = reg[n];
+			uint32 sv = reg[sreg];
+			GSU.vLastRamAdr = adr;
+			if (status & FLG_ALT1)
+			{
+				cycles += cost_mem;
+				ram_bank[USEX16(adr)] = (uint8) sv;
+			}
+			else
+			{
+				cycles += cost_mem << 1;
+				ram_bank[USEX16(adr)] = (uint8) sv;
+				ram_bank[USEX16(adr ^ 1)] = (uint8) (sv >> 8);
+			}
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+		}
+
+		case 0x3c: /* LOOP */
+		{
+			uint32 v = --reg[12];
+			sign = zero = v;
+			if ((uint16) v != 0)
+				reg[15] = reg[13];
+			else
+				reg[15]++;
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x3d: /* ALT1 */
+			status = (status | FLG_ALT1) & ~FLG_B;
+			reg[15]++;
+			break;
+
+		case 0x3e: /* ALT2 */
+			status = (status | FLG_ALT2) & ~FLG_B;
+			reg[15]++;
+			break;
+
+		case 0x3f: /* ALT3 */
+			status = (status | FLG_ALT1 | FLG_ALT2) & ~FLG_B;
+			reg[15]++;
+			break;
+
+		case 0x40 ... 0x4b: /* LDW / LDB (Rn) */
+		{
+			uint32 adr = reg[n];
+			uint32 v;
+			GSU.vLastRamAdr = adr;
+			if (status & FLG_ALT1)
+			{
+				cycles += cost_mem;
+				v = (uint32) ram_bank[USEX16(adr)];
+			}
+			else
+			{
+				cycles += cost_mem << 1;
+				v = (uint32) ram_bank[USEX16(adr)] | ((uint32) ram_bank[USEX16(adr ^ 1)] << 8);
+			}
+			reg[15]++;
+			reg[dreg] = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x4c: /* PLOT / RPIX */
+			if (!(status & FLG_ALT1))
+			{
+				uint32 mode = GSU.vMode;
+				if (__builtin_expect(mode == 4, 0))
+					break;
+				uint32 x = USEX8(reg[1]);
+				uint32 y = USEX8(reg[2]);
+				reg[15]++;
+				EE_CLRFLAGS();
+				reg[1]++;
+				if (mode == 0)
+				{
+					cycles += ((cost_mem << 1) >> 3) + 1;
+					if (y >= GSU.vScreenHeight)
+						break;
+					uint32 por = GSU.vPlotOptionReg;
+					if (!(por & PLOT_TRANSPARENT) && !(GSU.vColorReg & 0xf))
+						break;
+					uint8 c = (por & PLOT_DITHER) && ((x ^ y) & 1) ? (uint8) (GSU.vColorReg >> 4) : (uint8) GSU.vColorReg;
+					uint16 *a16 = (uint16 *) (GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1));
+					uint32 m = 0x8080u >> (x & 7);
+					a16[0] = (uint16) ((a16[0] & ~m) | (m & ee_plot_pmask[c & 3]));
+				}
+				else if (mode < 3)
+				{
+					cycles += ((cost_mem << 2) >> 3) + 1;
+					if (y >= GSU.vScreenHeight)
+						break;
+					uint32 por = GSU.vPlotOptionReg;
+					if (!(por & PLOT_TRANSPARENT) && !(GSU.vColorReg & 0xf))
+						break;
+					uint8 c = (por & PLOT_DITHER) && ((x ^ y) & 1) ? (uint8) (GSU.vColorReg >> 4) : (uint8) GSU.vColorReg;
+					uint16 *a16 = (uint16 *) (GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1));
+					uint32 m = 0x8080u >> (x & 7);
+					a16[0] = (uint16) ((a16[0] & ~m) | (m & ee_plot_pmask[c & 3]));
+					a16[8] = (uint16) ((a16[8] & ~m) | (m & ee_plot_pmask[(c >> 2) & 3]));
+				}
+				else
+				{
+					cycles += cost_mem + 1;
+					if (y >= GSU.vScreenHeight)
+						break;
+					uint8 c = (uint8) GSU.vColorReg;
+					uint32 por = GSU.vPlotOptionReg;
+					if (!(por & PLOT_TRANSPARENT))
+					{
+						if ((por & PLOT_FREEZEHIGH) ? !(c & 0xf) : !c)
+							break;
+					}
+					uint16 *a16 = (uint16 *) (GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1));
+					uint32 m = 0x8080u >> (x & 7);
+					a16[0]  = (uint16) ((a16[0]  & ~m) | (m & ee_plot_pmask[c & 3]));
+					a16[8]  = (uint16) ((a16[8]  & ~m) | (m & ee_plot_pmask[(c >> 2) & 3]));
+					a16[16] = (uint16) ((a16[16] & ~m) | (m & ee_plot_pmask[(c >> 4) & 3]));
+					a16[24] = (uint16) ((a16[24] & ~m) | (m & ee_plot_pmask[(c >> 6) & 3]));
+				}
+			}
+			else
+			{
+				uint32 mode = GSU.vMode;
+				if (__builtin_expect(mode == 4, 0))
+					break;
+				uint32 x = USEX8(reg[1]);
+				uint32 y = USEX8(reg[2]);
+				reg[15]++;
+				cycles += (mode == 0) ? (cost_mem << 1) : ((mode < 3) ? (cost_mem << 2) : (cost_mem << 3));
+				if (y >= GSU.vScreenHeight)
+					break;
+				const uint8 *a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
+				uint8 v = 128 >> (x & 7);
+				uint32 px = ((uint32) ((a[0x00] & v) != 0) << 0) |
+					    ((uint32) ((a[0x01] & v) != 0) << 1);
+				if (mode >= 1)
+				{
+					px |= ((uint32) ((a[0x10] & v) != 0) << 2) |
+					      ((uint32) ((a[0x11] & v) != 0) << 3);
+					if (mode == 3)
+					{
+						px |= ((uint32) ((a[0x20] & v) != 0) << 4) |
+						      ((uint32) ((a[0x21] & v) != 0) << 5) |
+						      ((uint32) ((a[0x30] & v) != 0) << 6) |
+						      ((uint32) ((a[0x31] & v) != 0) << 7);
+						zero = px;
+					}
+				}
+				reg[dreg] = px;
+				EE_TESTR14();
+				EE_CLRFLAGS();
+			}
+			break;
+
+		case 0x4d: /* SWAP */
+		{
+			uint32 sv = reg[sreg];
+			uint32 v = ((sv & 0xff) << 8) | ((sv >> 8) & 0xff);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x4e: /* COLOR / CMODE */
+			if (!(status & FLG_ALT1))
+			{
+				uint8 c = (uint8) reg[sreg];
+				uint32 por = GSU.vPlotOptionReg;
+				if (por & PLOT_HIGHNIBBLE)
+					c = (c & 0xf0) | (c >> 4);
+				if (por & PLOT_FREEZEHIGH)
+					GSU.vColorReg = (GSU.vColorReg & 0xf0) | (c & 0x0f);
+				else
+					GSU.vColorReg = USEX8(c);
+				EE_CLRFLAGS();
+				reg[15]++;
+			}
+			else
+			{
+				GSU.vPlotOptionReg = reg[sreg];
+				GSU.vScreenHeight = (GSU.vPlotOptionReg & PLOT_OBJECT) ? 256 : GSU.vScreenRealHeight;
+				fx_computeScreenPointers();
+				EE_CLRFLAGS();
+				reg[15]++;
+			}
+			break;
+
+		case 0x4f: /* NOT */
+		{
+			uint32 v = ~reg[sreg];
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x50 ... 0x5f: /* ADD / ADC */
+		{
+			uint32 sv = reg[sreg];
+			uint32 rhs = (status & FLG_ALT2) ? n : (uint32) SUSEX16(reg[n]);
+			int32 cin = (status & FLG_ALT1) ? ((status & FLG_ALT2) ? SUSEX16(carry) : SEX16(carry)) : 0;
+			int32 s = SUSEX16(sv) + (int32) rhs + cin;
+			carry = s >= 0x10000;
+			ov = ~(sv ^ rhs) & (rhs ^ (uint32) s) & 0x8000;
+			sign = zero = (uint32) s;
+			reg[15]++;
+			reg[dreg] = (uint32) s;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x60 ... 0x6f: /* SUB / SBC / CMP */
+		{
+			uint32 alt = (status >> 8) & 3;
+			uint32 sv = reg[sreg];
+			uint32 rhs = (alt == 2) ? n : (uint32) SUSEX16(reg[n]);
+			int32 borrow = (alt == 1) ? SUSEX16(carry ^ 1) : 0;
+			int32 s = SUSEX16(sv) - (int32) rhs - borrow;
+			carry = s >= 0;
+			ov = (sv ^ rhs) & (sv ^ (uint32) s) & 0x8000;
+			sign = zero = (uint32) s;
+			reg[15]++;
+			if (alt != 3)
+			{
+				reg[dreg] = (uint32) s;
+				EE_TESTR14();
+			}
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x70: /* MERGE */
+		{
+			uint32 v = (reg[7] & 0xff00) | ((reg[8] & 0xff00) >> 8);
+			reg[15]++;
+			reg[dreg] = v;
+			ov = (v & 0xc0c0) << 16;
+			zero = !(v & 0xf0f0);
+			sign = (v | (v << 8)) & 0x8000;
+			carry = (v & 0xe0e0) != 0;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x71 ... 0x7f: /* AND / BIC */
+		{
+			uint32 rhs = (status & FLG_ALT2) ? n : reg[n];
+			uint32 v = (status & FLG_ALT1) ? (reg[sreg] & ~rhs) : (reg[sreg] & rhs);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x80 ... 0x8f: /* MULT / UMULT */
+		{
+			cycles += GSU.vCostMult;
+			uint32 sv = reg[sreg];
+			uint32 v = (status & FLG_ALT1)
+				? (USEX8(sv) * ((status & FLG_ALT2) ? n : USEX8(reg[n])))
+				: (uint32) (SEX8(sv) * ((status & FLG_ALT2) ? (int32) n : SEX8(reg[n])));
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x90: /* SBK */
+		{
+			cycles += cost_mem << 1;
+			uint32 sv = reg[sreg];
+			ram_bank[USEX16(GSU.vLastRamAdr)] = (uint8) sv;
+			ram_bank[USEX16(GSU.vLastRamAdr ^ 1)] = (uint8) (sv >> 8);
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+		}
+
+		case 0x91 ... 0x94: /* LINK #1..#4 */
+			reg[11] = reg[15] + n;
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+
+		case 0x95: /* SEX */
+		{
+			uint32 v = (uint32) SEX8(reg[sreg]);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x96: /* ASR / DIV2 */
+		{
+			int32 s = SEX16(reg[sreg]);
+			carry = s & 1;
+			uint32 v = ((status & FLG_ALT1) && s == -1) ? 0u : (uint32) (s >> 1);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x97: /* ROR */
+		{
+			uint32 sv = reg[sreg];
+			uint32 v = (USEX16(sv) >> 1) | (carry << 15);
+			carry = sv & 1;
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x98 ... 0x9d: /* JMP / LJMP */
+			if (!(status & FLG_ALT1))
+			{
+				reg[15] = reg[n];
+				EE_CLRFLAGS();
+			}
+			else
+			{
+				GSU.vPrgBankReg = reg[n] & 0x7f;
+				prg_bank = GSU.pvPrgBank = GSU.apvRomBank[GSU.vPrgBankReg];
+				reg[15] = reg[sreg];
+				GSU.vCacheMask = cache_mask;
+				fx_flushCache();
+				cbr = GSU.vCacheBaseReg = reg[15] & 0xfff0;
+				cache_active = GSU.bCacheActive = TRUE;
+				cache_mask = GSU.vCacheMask;
+				EE_CLRFLAGS();
+			}
+			break;
+
+		case 0x9e: /* LOB */
+		{
+			uint32 v = USEX8(reg[sreg]);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v << 8;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0x9f: /* FMULT / LMULT */
+		{
+			cycles += GSU.vCostFmult;
+			uint32 c = (uint32) (SEX16(reg[sreg]) * SEX16(reg[6]));
+			uint32 v = c >> 16;
+			if (status & FLG_ALT1)
+			{
+				reg[4] = c;
+				reg[15]++;
+				reg[dreg] = v;
+				sign = zero = v;
+				carry = (reg[4] >> 15) & 1;
+			}
+			else
+			{
+				reg[15]++;
+				reg[dreg] = v;
+				sign = zero = v;
+				carry = (c >> 15) & 1;
+			}
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0xa0 ... 0xaf: /* IBT / LMS / SMS */
+		{
+			uint32 alt = (status >> 8) & 3;
+			if (alt == 0)
+			{
+				uint8 v = (uint8) pipe;
+				reg[15]++;
+				EE_FETCHPIPE();
+				reg[15]++;
+				reg[n] = SEX8(v);
+				EE_CLRFLAGS();
+				if (n == 14)
+					EE_READR14();
+			}
+			else if (alt == 2)
+			{
+				uint32 v = reg[n];
+				cycles += cost_mem << 1;
+				uint32 adr = pipe << 1;
+				GSU.vLastRamAdr = adr;
+				reg[15]++;
+				EE_FETCHPIPE();
+				ram_bank[USEX16(adr)] = (uint8) v;
+				ram_bank[USEX16(adr + 1)] = (uint8) (v >> 8);
+				EE_CLRFLAGS();
+				reg[15]++;
+			}
+			else
+			{
+				cycles += cost_mem << 1;
+				uint32 adr = pipe << 1;
+				GSU.vLastRamAdr = adr;
+				reg[15]++;
+				EE_FETCHPIPE();
+				reg[15]++;
+				reg[n] = (uint32) ram_bank[USEX16(adr)] | ((uint32) ram_bank[USEX16(adr + 1)] << 8);
+				EE_CLRFLAGS();
+				if (n == 14)
+					EE_READR14();
+			}
+			break;
+		}
+
+		case 0xb0 ... 0xbf: /* FROM / MOVES */
+			if (status & FLG_B)
+			{
+				uint32 v = reg[n];
+				reg[15]++;
+				reg[dreg] = v;
+				ov = (v & 0x80) << 16;
+				sign = zero = v;
+				EE_TESTR14();
+				EE_CLRFLAGS();
+			}
+			else
+			{
+				sreg = n;
+				reg[15]++;
+			}
+			break;
+
+		case 0xc0: /* HIB */
+		{
+			uint32 v = USEX8(reg[sreg] >> 8);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v << 8;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0xc1 ... 0xcf: /* OR / XOR */
+		{
+			uint32 rhs = (status & FLG_ALT2) ? n : reg[n];
+			uint32 v = (status & FLG_ALT1) ? (reg[sreg] ^ rhs) : (reg[sreg] | rhs);
+			reg[15]++;
+			reg[dreg] = v;
+			sign = zero = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0xd0 ... 0xde: /* INC Rn */
+		{
+			uint32 v = reg[n] + 1;
+			reg[n] = v;
+			sign = zero = v;
+			EE_CLRFLAGS();
+			reg[15]++;
+			if (n == 14)
+				EE_READR14();
+			break;
+		}
+
+		case 0xdf: /* GETC / RAMB / ROMB */
+		{
+			uint32 alt = (status >> 8) & 3;
+			if (alt < 2)
+			{
+				uint8 c = GSU.vRomBuffer;
+				uint32 por = GSU.vPlotOptionReg;
+				if (por & PLOT_HIGHNIBBLE)
+					c = (c & 0xf0) | (c >> 4);
+				if (por & PLOT_FREEZEHIGH)
+					GSU.vColorReg = (GSU.vColorReg & 0xf0) | (c & 0x0f);
+				else
+					GSU.vColorReg = USEX8(c);
+			}
+			else if (alt == 2)
+			{
+				GSU.vRamBankReg = reg[sreg] & (FX_RAM_BANKS - 1);
+				ram_bank = GSU.pvRamBank = GSU.apvRamBank[GSU.vRamBankReg & 0x3];
+			}
+			else
+			{
+				GSU.vRomBankReg = USEX8(reg[sreg]) & 0x7f;
+				rom_bank = GSU.pvRomBank = GSU.apvRomBank[GSU.vRomBankReg];
+			}
+			EE_CLRFLAGS();
+			reg[15]++;
+			break;
+		}
+
+		case 0xe0 ... 0xee: /* DEC Rn */
+		{
+			uint32 v = reg[n] - 1;
+			reg[n] = v;
+			sign = zero = v;
+			EE_CLRFLAGS();
+			reg[15]++;
+			if (n == 14)
+				EE_READR14();
+			break;
+		}
+
+		case 0xef: /* GETB / GETBH / GETBL / GETBS */
+		{
+			cycles += cost_mem;
+			uint32 alt = (status >> 8) & 3;
+			uint32 v;
+			if (alt == 0)
+				v = (uint32) GSU.vRomBuffer;
+			else if (alt == 1)
+				v = USEX8(reg[sreg]) | (USEX8(GSU.vRomBuffer) << 8);
+			else if (alt == 2)
+				v = (reg[sreg] & 0xff00) | USEX8(GSU.vRomBuffer);
+			else
+				v = SEX8(GSU.vRomBuffer);
+			reg[15]++;
+			reg[dreg] = v;
+			EE_TESTR14();
+			EE_CLRFLAGS();
+			break;
+		}
+
+		case 0xf0 ... 0xff: /* IWT / LM / SM */
+		{
+			uint32 alt = (status >> 8) & 3;
+			if (alt == 0)
+			{
+				uint32 v = pipe;
+				reg[15]++;
+				EE_FETCHPIPE();
+				reg[15]++;
+				v |= USEX8(pipe) << 8;
+				EE_FETCHPIPE();
+				reg[15]++;
+				reg[n] = v;
+				EE_CLRFLAGS();
+				if (n == 14)
+					EE_READR14();
+			}
+			else if (alt == 2)
+			{
+				uint32 v = reg[n];
+				cycles += cost_mem << 1;
+				uint32 adr = pipe;
+				reg[15]++;
+				EE_FETCHPIPE();
+				reg[15]++;
+				adr |= USEX8(pipe) << 8;
+				GSU.vLastRamAdr = adr;
+				EE_FETCHPIPE();
+				ram_bank[USEX16(adr)] = (uint8) v;
+				ram_bank[USEX16(adr ^ 1)] = (uint8) (v >> 8);
+				EE_CLRFLAGS();
+				reg[15]++;
+			}
+			else
+			{
+				cycles += cost_mem << 1;
+				uint32 adr = pipe;
+				reg[15]++;
+				EE_FETCHPIPE();
+				reg[15]++;
+				adr |= USEX8(pipe) << 8;
+				GSU.vLastRamAdr = adr;
+				EE_FETCHPIPE();
+				reg[15]++;
+				reg[n] = (uint32) ram_bank[USEX16(adr)] | ((uint32) ram_bank[USEX16(adr ^ 1)] << 8);
+				EE_CLRFLAGS();
+				if (n == 14)
+					EE_READR14();
+			}
+			break;
+		}
+		}
+	}
+
+	#undef EE_BRA_COND
+	#undef EE_TESTR14
+	#undef EE_READR14
+	#undef EE_CLRFLAGS
+	#undef EE_FETCHPIPE
+
+	GSU.pvSreg = &GSU.avReg[sreg];
+	GSU.pvDreg = &GSU.avReg[dreg];
+	GSU.vStatusReg = status;
+	GSU.vPipe = (uint8) pipe;
+	GSU.vCycles = cycles;
+	GSU.vSign = sign;
+	GSU.vZero = zero;
+	GSU.vCarry = carry;
+	GSU.vOverflow = ov;
+	GSU.vCacheMask = cache_mask;
+}
+#endif
+
 uint32 fx_run (uint32 nInstructions)
 {
 	if (GSU.bCycleMode)
 	{
+#ifdef _EE
+		ee_fx_run(nInstructions);
+		return (0);
+#else
 		// nInstructions is a master-cycle budget in this mode; each FX_STEP
 		// accrues its real cost into GSU.vCycles (fetch source, memory ops).
 		GSU.vCycles = 0;
@@ -3998,6 +4862,7 @@ uint32 fx_run (uint32 nInstructions)
 			FX_STEP;
 
 		return (0);
+#endif
 	}
 
 	GSU.vCounter = nInstructions;

@@ -294,6 +294,17 @@ static void DSP1_Op20 (void)
 #endif
 }
 
+#ifdef _MIPS_ARCH_R5900
+/* R5900 hardware leading-sign-bit count (`plzcw` returns leading sign bits - 1
+ * on each 32-bit word, or 31 for 0 / -1). Replaces libgcc `__clzdi2` calls. */
+static inline int16 ee_dsp1_norm16 (int16 m)
+{
+	int32 r;
+	__asm__ ("plzcw %0, %1" : "=r" (r) : "r" ((int32) m));
+	return (int16) ((r & 0x1f) - 16);
+}
+#endif
+
 static void DSP1_Inverse (int16 Coefficient, int16 Exponent, int16 *iCoefficient, int16 *iExponent)
 {
 	// Step One: Division by Zero
@@ -316,7 +327,11 @@ static void DSP1_Inverse (int16 Coefficient, int16 Exponent, int16 *iCoefficient
 		}
 
 		// Step Three: Normalize
-#ifdef __GNUC__
+#ifdef _MIPS_ARCH_R5900
+		const int shift = (int) ee_dsp1_norm16(Coefficient);
+		Coefficient <<= shift;
+		Exponent -= shift;
+#elif defined(__GNUC__)
 		const int shift = __builtin_clz(Coefficient) - (8 * sizeof(int) - 15);
 		Coefficient <<= shift;
 		Exponent -= shift;
@@ -406,7 +421,9 @@ static void DSP1_Normalize (int16 m, int16 *Coefficient, int16 *Exponent)
 {
 	int16	e = 0;
 
-#ifdef __GNUC__
+#ifdef _MIPS_ARCH_R5900
+	e = ee_dsp1_norm16(m);
+#elif defined(__GNUC__)
 	int16	n = m < 0 ? ~m : m;
 
 	if (n == 0)
@@ -448,7 +465,9 @@ static void DSP1_NormalizeDouble (int32 Product, int16 *Coefficient, int16 *Expo
 	int16	m = Product >> 15;
 	int16	e = 0;
 
-#ifdef __GNUC__
+#ifdef _MIPS_ARCH_R5900
+	e = ee_dsp1_norm16(m);
+#elif defined(__GNUC__)
 	int16	t = m < 0 ? ~m : m;
 
 	if (t == 0)
@@ -484,7 +503,9 @@ static void DSP1_NormalizeDouble (int32 Product, int16 *Coefficient, int16 *Expo
 			*Coefficient += n * DSP1ROM[0x0040 - e] >> 15;
 		else
 		{
-#ifdef __GNUC__
+#ifdef _MIPS_ARCH_R5900
+			e += ee_dsp1_norm16(m < 0 ? (int16) (n | 0x8000) : n);
+#elif defined(__GNUC__)
 			t = m < 0 ? ~(n | 0x8000) : n;
 
 			if (t == 0)
@@ -720,6 +741,31 @@ static int16 DSP1_ShiftR (int16 C, int16 E)
 	return (C * DSP1ROM[0x0031 + E] >> 15);
 }
 
+#ifdef _EE
+static struct
+{
+	uint64	key;
+	int32	hx, hy, vx, vy, vz;
+} ee_dsp1_proj = { ~0ULL, 0, 0, 0, 0, 0 };
+
+static inline void ee_dsp1_sync_proj (void)
+{
+	uint64 k = ((uint64) (uint16) DSP1.SinAas) |
+		   ((uint64) (uint16) DSP1.CosAas << 16) |
+		   ((uint64) (uint16) DSP1.SinAzs << 32) |
+		   ((uint64) (uint16) DSP1.CosAzs << 48);
+	if (__builtin_expect(k != ee_dsp1_proj.key, 0))
+	{
+		ee_dsp1_proj.key = k;
+		ee_dsp1_proj.hx =  DSP1.CosAas *  0x7fff >> 15;
+		ee_dsp1_proj.hy =  DSP1.SinAas *  0x7fff >> 15;
+		ee_dsp1_proj.vx =  DSP1.CosAzs * -DSP1.SinAas >> 15;
+		ee_dsp1_proj.vy =  DSP1.CosAzs *  DSP1.CosAas >> 15;
+		ee_dsp1_proj.vz = -DSP1.SinAzs *  0x7fff >> 15;
+	}
+}
+#endif
+
 static void DSP1_Project (int16 X, int16 Y, int16 Z, int16 *H, int16 *V, int16 *M)
 {
 	int32	aux, aux4;
@@ -768,6 +814,25 @@ static void DSP1_Project (int16 X, int16 Y, int16 Z, int16 *H, int16 *V, int16 *
 	DSP1_Inverse(C10, 0, &C4, &E4);
 	C2 = C4 * DSP1.C_Les >> 15; // scale factor
 
+#ifdef _EE
+	ee_dsp1_sync_proj();
+	// H
+	E7 = 0;
+	C16 = Px * ee_dsp1_proj.hx >> 15;
+	C20 = Py * ee_dsp1_proj.hy >> 15;
+	C17 = C16 + C20;
+
+	C18 = C17 * C2 >> 15;
+	DSP1_Normalize(C18, &C19, &E7);
+	*H = DSP1_Truncate(C19, DSP1.E_Les - E2 + refE + E7);
+
+	// V
+	E6 = 0;
+	C21 = Px * ee_dsp1_proj.vx >> 15;
+	C22 = Py * ee_dsp1_proj.vy >> 15;
+	C23 = Pz * ee_dsp1_proj.vz >> 15;
+	C24 = C21 + C22 + C23;
+#else
 	// H
 	E7 = 0;
 	C16 = Px * ( DSP1.CosAas *  0x7fff >> 15) >> 15;
@@ -784,6 +849,7 @@ static void DSP1_Project (int16 X, int16 Y, int16 Z, int16 *H, int16 *V, int16 *
 	C22 = Py * ( DSP1.CosAzs *  DSP1.CosAas >> 15) >> 15;
 	C23 = Pz * (-DSP1.SinAzs *  0x7fff >> 15) >> 15;
 	C24 = C21 + C22 + C23; // scalar product of P with the normalized vertical vector of the screen...
+#endif
 
 	C26 = C24 * C2 >> 15; // ... multiplied by the scale factor
 	DSP1_Normalize(C26, &C25, &E6);
@@ -871,11 +937,64 @@ static void DSP1_Op21 (void)
 	DSP1.matrixC[2][2] =   (DSP1.Op21m * CosAx >> 15) * CosAy >> 15;
 }
 
+#ifdef _MIPS_ARCH_R5900
+/* 3-way 4-lane R5900 MMI signed Q15 linear combination:
+ * out_k = (s0 * v0_k >> 15) + (s1 * v1_k >> 15) + (s2 * v2_k >> 15). */
+static inline void ee_dsp1_madd3 (int16 s0, int16 v0x, int16 v0y, int16 v0z,
+				  int16 s1, int16 v1x, int16 v1y, int16 v1z,
+				  int16 s2, int16 v2x, int16 v2y, int16 v2z,
+				  int16 *o0, int16 *o1, int16 *o2)
+{
+	uint64 r0_lo = (uint16) v0x | ((uint64) (uint16) v0y << 32);
+	uint64 r0_hi = (uint16) v0z;
+	uint64 r1_lo = (uint16) v1x | ((uint64) (uint16) v1y << 32);
+	uint64 r1_hi = (uint16) v1z;
+	uint64 r2_lo = (uint16) v2x | ((uint64) (uint16) v2y << 32);
+	uint64 r2_hi = (uint16) v2z;
+	uint64 out_lo, out_hi;
+	__asm__ __volatile__ (
+		"pextlw $8,  %2,  %2\n\t"
+		"pcpyld $8,  $8,  $8\n\t"
+		"pcpyld $9,  %4,  %3\n\t"
+		"pmulth $8,  $8,  $9\n\t"
+		"psraw  $8,  $8,  15\n\t"
+		"pextlw $10, %5,  %5\n\t"
+		"pcpyld $10, $10, $10\n\t"
+		"pcpyld $9,  %7,  %6\n\t"
+		"pmulth $10, $10, $9\n\t"
+		"psraw  $10, $10, 15\n\t"
+		"paddw  $8,  $8,  $10\n\t"
+		"pextlw $10, %8,  %8\n\t"
+		"pcpyld $10, $10, $10\n\t"
+		"pcpyld $9,  %10, %9\n\t"
+		"pmulth $10, $10, $9\n\t"
+		"psraw  $10, $10, 15\n\t"
+		"paddw  %0,  $8,  $10\n\t"
+		"pcpyud %1,  %0,  %0\n\t"
+		: "=&r" (out_lo), "=&r" (out_hi)
+		: "r" ((int32) s0), "r" (r0_lo), "r" (r0_hi),
+		  "r" ((int32) s1), "r" (r1_lo), "r" (r1_hi),
+		  "r" ((int32) s2), "r" (r2_lo), "r" (r2_hi)
+		: "$8", "$9", "$10", "hi", "lo"
+	);
+	*o0 = (int16) out_lo;
+	*o1 = (int16) (out_lo >> 32);
+	*o2 = (int16) out_hi;
+}
+#endif
+
 static void DSP1_Op0D (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	ee_dsp1_madd3(DSP1.Op0DX, DSP1.matrixA[0][0], DSP1.matrixA[1][0], DSP1.matrixA[2][0],
+		      DSP1.Op0DY, DSP1.matrixA[0][1], DSP1.matrixA[1][1], DSP1.matrixA[2][1],
+		      DSP1.Op0DZ, DSP1.matrixA[0][2], DSP1.matrixA[1][2], DSP1.matrixA[2][2],
+		      &DSP1.Op0DF, &DSP1.Op0DL, &DSP1.Op0DU);
+#else
 	DSP1.Op0DF = (DSP1.Op0DX * DSP1.matrixA[0][0] >> 15) + (DSP1.Op0DY * DSP1.matrixA[0][1] >> 15) + (DSP1.Op0DZ * DSP1.matrixA[0][2] >> 15);
 	DSP1.Op0DL = (DSP1.Op0DX * DSP1.matrixA[1][0] >> 15) + (DSP1.Op0DY * DSP1.matrixA[1][1] >> 15) + (DSP1.Op0DZ * DSP1.matrixA[1][2] >> 15);
 	DSP1.Op0DU = (DSP1.Op0DX * DSP1.matrixA[2][0] >> 15) + (DSP1.Op0DY * DSP1.matrixA[2][1] >> 15) + (DSP1.Op0DZ * DSP1.matrixA[2][2] >> 15);
+#endif
 
 #ifdef DebugDSP1
 	Log_Message("OP0D X: %d Y: %d Z: %d / F: %d L: %d U: %d", DSP1.Op0DX, DSP1.Op0DY, DSP1.Op0DZ, DSP1.Op0DF, DSP1.Op0DL, DSP1.Op0DU);
@@ -884,9 +1003,16 @@ static void DSP1_Op0D (void)
 
 static void DSP1_Op1D (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	ee_dsp1_madd3(DSP1.Op1DX, DSP1.matrixB[0][0], DSP1.matrixB[1][0], DSP1.matrixB[2][0],
+		      DSP1.Op1DY, DSP1.matrixB[0][1], DSP1.matrixB[1][1], DSP1.matrixB[2][1],
+		      DSP1.Op1DZ, DSP1.matrixB[0][2], DSP1.matrixB[1][2], DSP1.matrixB[2][2],
+		      &DSP1.Op1DF, &DSP1.Op1DL, &DSP1.Op1DU);
+#else
 	DSP1.Op1DF = (DSP1.Op1DX * DSP1.matrixB[0][0] >> 15) + (DSP1.Op1DY * DSP1.matrixB[0][1] >> 15) + (DSP1.Op1DZ * DSP1.matrixB[0][2] >> 15);
 	DSP1.Op1DL = (DSP1.Op1DX * DSP1.matrixB[1][0] >> 15) + (DSP1.Op1DY * DSP1.matrixB[1][1] >> 15) + (DSP1.Op1DZ * DSP1.matrixB[1][2] >> 15);
 	DSP1.Op1DU = (DSP1.Op1DX * DSP1.matrixB[2][0] >> 15) + (DSP1.Op1DY * DSP1.matrixB[2][1] >> 15) + (DSP1.Op1DZ * DSP1.matrixB[2][2] >> 15);
+#endif
 
 #ifdef DebugDSP1
 	Log_Message("OP1D X: %d Y: %d Z: %d / F: %d L: %d U: %d", DSP1.Op1DX, DSP1.Op1DY, DSP1.Op1DZ, DSP1.Op1DF, DSP1.Op1DL, DSP1.Op1DU);
@@ -895,9 +1021,16 @@ static void DSP1_Op1D (void)
 
 static void DSP1_Op2D (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	ee_dsp1_madd3(DSP1.Op2DX, DSP1.matrixC[0][0], DSP1.matrixC[1][0], DSP1.matrixC[2][0],
+		      DSP1.Op2DY, DSP1.matrixC[0][1], DSP1.matrixC[1][1], DSP1.matrixC[2][1],
+		      DSP1.Op2DZ, DSP1.matrixC[0][2], DSP1.matrixC[1][2], DSP1.matrixC[2][2],
+		      &DSP1.Op2DF, &DSP1.Op2DL, &DSP1.Op2DU);
+#else
 	DSP1.Op2DF = (DSP1.Op2DX * DSP1.matrixC[0][0] >> 15) + (DSP1.Op2DY * DSP1.matrixC[0][1] >> 15) + (DSP1.Op2DZ * DSP1.matrixC[0][2] >> 15);
 	DSP1.Op2DL = (DSP1.Op2DX * DSP1.matrixC[1][0] >> 15) + (DSP1.Op2DY * DSP1.matrixC[1][1] >> 15) + (DSP1.Op2DZ * DSP1.matrixC[1][2] >> 15);
 	DSP1.Op2DU = (DSP1.Op2DX * DSP1.matrixC[2][0] >> 15) + (DSP1.Op2DY * DSP1.matrixC[2][1] >> 15) + (DSP1.Op2DZ * DSP1.matrixC[2][2] >> 15);
+#endif
 
 #ifdef DebugDSP1
 	Log_Message("OP2D X: %d Y: %d Z: %d / F: %d L: %d U: %d", DSP1.Op2DX, DSP1.Op2DY, DSP1.Op2DZ, DSP1.Op2DF, DSP1.Op2DL, DSP1.Op2DU);
@@ -906,9 +1039,16 @@ static void DSP1_Op2D (void)
 
 static void DSP1_Op03 (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	ee_dsp1_madd3(DSP1.Op03F, DSP1.matrixA[0][0], DSP1.matrixA[0][1], DSP1.matrixA[0][2],
+		      DSP1.Op03L, DSP1.matrixA[1][0], DSP1.matrixA[1][1], DSP1.matrixA[1][2],
+		      DSP1.Op03U, DSP1.matrixA[2][0], DSP1.matrixA[2][1], DSP1.matrixA[2][2],
+		      &DSP1.Op03X, &DSP1.Op03Y, &DSP1.Op03Z);
+#else
 	DSP1.Op03X = (DSP1.Op03F * DSP1.matrixA[0][0] >> 15) + (DSP1.Op03L * DSP1.matrixA[1][0] >> 15) + (DSP1.Op03U * DSP1.matrixA[2][0] >> 15);
 	DSP1.Op03Y = (DSP1.Op03F * DSP1.matrixA[0][1] >> 15) + (DSP1.Op03L * DSP1.matrixA[1][1] >> 15) + (DSP1.Op03U * DSP1.matrixA[2][1] >> 15);
 	DSP1.Op03Z = (DSP1.Op03F * DSP1.matrixA[0][2] >> 15) + (DSP1.Op03L * DSP1.matrixA[1][2] >> 15) + (DSP1.Op03U * DSP1.matrixA[2][2] >> 15);
+#endif
 
 #ifdef DebugDSP1
 	Log_Message("OP03 F: %d L: %d U: %d / X: %d Y: %d Z: %d", DSP1.Op03F, DSP1.Op03L, DSP1.Op03U, DSP1.Op03X, DSP1.Op03Y, DSP1.Op03Z);
@@ -917,9 +1057,16 @@ static void DSP1_Op03 (void)
 
 static void DSP1_Op13 (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	ee_dsp1_madd3(DSP1.Op13F, DSP1.matrixB[0][0], DSP1.matrixB[0][1], DSP1.matrixB[0][2],
+		      DSP1.Op13L, DSP1.matrixB[1][0], DSP1.matrixB[1][1], DSP1.matrixB[1][2],
+		      DSP1.Op13U, DSP1.matrixB[2][0], DSP1.matrixB[2][1], DSP1.matrixB[2][2],
+		      &DSP1.Op13X, &DSP1.Op13Y, &DSP1.Op13Z);
+#else
 	DSP1.Op13X = (DSP1.Op13F * DSP1.matrixB[0][0] >> 15) + (DSP1.Op13L * DSP1.matrixB[1][0] >> 15) + (DSP1.Op13U * DSP1.matrixB[2][0] >> 15);
 	DSP1.Op13Y = (DSP1.Op13F * DSP1.matrixB[0][1] >> 15) + (DSP1.Op13L * DSP1.matrixB[1][1] >> 15) + (DSP1.Op13U * DSP1.matrixB[2][1] >> 15);
 	DSP1.Op13Z = (DSP1.Op13F * DSP1.matrixB[0][2] >> 15) + (DSP1.Op13L * DSP1.matrixB[1][2] >> 15) + (DSP1.Op13U * DSP1.matrixB[2][2] >> 15);
+#endif
 
 #ifdef DebugDSP1
 	Log_Message("OP13 F: %d L: %d U: %d / X: %d Y: %d Z: %d", DSP1.Op13F, DSP1.Op13L, DSP1.Op13U, DSP1.Op13X, DSP1.Op13Y, DSP1.Op13Z);
@@ -928,9 +1075,16 @@ static void DSP1_Op13 (void)
 
 static void DSP1_Op23 (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	ee_dsp1_madd3(DSP1.Op23F, DSP1.matrixC[0][0], DSP1.matrixC[0][1], DSP1.matrixC[0][2],
+		      DSP1.Op23L, DSP1.matrixC[1][0], DSP1.matrixC[1][1], DSP1.matrixC[1][2],
+		      DSP1.Op23U, DSP1.matrixC[2][0], DSP1.matrixC[2][1], DSP1.matrixC[2][2],
+		      &DSP1.Op23X, &DSP1.Op23Y, &DSP1.Op23Z);
+#else
 	DSP1.Op23X = (DSP1.Op23F * DSP1.matrixC[0][0] >> 15) + (DSP1.Op23L * DSP1.matrixC[1][0] >> 15) + (DSP1.Op23U * DSP1.matrixC[2][0] >> 15);
 	DSP1.Op23Y = (DSP1.Op23F * DSP1.matrixC[0][1] >> 15) + (DSP1.Op23L * DSP1.matrixC[1][1] >> 15) + (DSP1.Op23U * DSP1.matrixC[2][1] >> 15);
 	DSP1.Op23Z = (DSP1.Op23F * DSP1.matrixC[0][2] >> 15) + (DSP1.Op23L * DSP1.matrixC[1][2] >> 15) + (DSP1.Op23U * DSP1.matrixC[2][2] >> 15);
+#endif
 
 #ifdef DebugDSP1
 	Log_Message("OP23 F: %d L: %d U: %d / X: %d Y: %d Z: %d", DSP1.Op23F, DSP1.Op23L, DSP1.Op23U, DSP1.Op23X, DSP1.Op23Y, DSP1.Op23Z);
