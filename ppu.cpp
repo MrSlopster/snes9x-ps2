@@ -1613,6 +1613,9 @@ void S9xSetCPU (uint8 Byte, uint16 Address)
 				if ((Byte & 1) != (Memory.FillRAM[0x420d] & 1))
 				{
 					Memory.FillRAM[0x420d] = Byte;
+				#ifdef _EE
+					CPU.FastROMSpeed = (Byte & 1) ? ONE_CYCLE : SLOW_ONE_CYCLE;
+				#endif
 					S9xSetPCBase(Registers.PBPC);
 				#ifdef _MIPS_ARCH_R5900
 					extern void ps2_jit_reset(void);

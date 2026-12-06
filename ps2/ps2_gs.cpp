@@ -202,7 +202,7 @@ static void clut_update(void)
 	}
 
 	const bool uses_extbg = PPU.BGMode == 7 && (Memory.FillRAM[0x2133] & 0x40);
-	if (uses_extbg && (!extbg_valid || memcmp(shadow_extbg, c, sizeof(shadow_extbg))))
+	if (uses_extbg && (!extbg_valid || memcmp(shadow_extbg + 1, c + 1, 127 * sizeof(uint16))))
 	{
 		memcpy(shadow_extbg, c, sizeof(shadow_extbg));
 		uint16 lo[256], hi[256];
@@ -218,10 +218,11 @@ static void clut_update(void)
 		any = true;
 	}
 
-	/* Usually nothing changed since the last band: one compare says so. */
+	/* Usually nothing changed since the last band: one compare says so.
+	 * Entry 0 (backdrop) is transparent in every CLUT and drawn separately. */
 	static uint16 last[256];
 	static int last_mode = -1;
-	if (clut_valid && last_mode == PPU.BGMode && !memcmp(last, c, sizeof(last)))
+	if (clut_valid && last_mode == PPU.BGMode && !memcmp(last + 1, c + 1, 255 * sizeof(uint16)))
 	{
 		if (any)
 		{
@@ -236,7 +237,7 @@ static void clut_update(void)
 	ps2_gs_stats.clut_bands++;
 
 	for (unsigned p = 0; p < 16; p++)
-		if (!clut_valid || memcmp(shadow4[p], c + p * 16, sizeof(shadow4[p])))
+		if (!clut_valid || memcmp(shadow4[p] + 1, c + p * 16 + 1, 15 * sizeof(uint16)))
 		{
 			memcpy(shadow4[p], c + p * 16, sizeof(shadow4[p]));
 			clut_small((vram->clut[0] >> 6) + p, shadow4[p], 16);
@@ -247,7 +248,7 @@ static void clut_update(void)
 	/* 2bpp palettes are only reachable in modes 0, 1, 4 and 5; the first
 	 * 128 colours. */
 	for (unsigned g = 0; g < 32; g++)
-		if (!clut_valid || memcmp(shadow2[g], c + g * 4, sizeof(shadow2[g])))
+		if (!clut_valid || memcmp(shadow2[g] + 1, c + g * 4 + 1, 3 * sizeof(uint16)))
 		{
 			memcpy(shadow2[g], c + g * 4, sizeof(shadow2[g]));
 			clut_small((vram->clut[2 + (g >> 4)] >> 6) + (g & 15), shadow2[g], 4);
@@ -256,7 +257,7 @@ static void clut_update(void)
 		}
 
 	const bool uses8 = PPU.BGMode == 3 || PPU.BGMode == 4 || PPU.BGMode == 7;
-	if (uses8 && (!clut_valid || memcmp(shadow8, c, sizeof(shadow8))))
+	if (uses8 && (!clut_valid || memcmp(shadow8 + 1, c + 1, 255 * sizeof(uint16))))
 	{
 		memcpy(shadow8, c, sizeof(shadow8));
 		ps2_gs_stats.clut8++;
@@ -264,7 +265,7 @@ static void clut_update(void)
 		any = true;
 	}
 	else if (!uses8)
-		shadow8[0] ^= 0x8000; /* stale: upload when an 8bpp mode comes */
+		shadow8[1] ^= 0x8000; /* stale: upload when an 8bpp mode comes */
 
 	clut_valid = true;
 	if (any)
@@ -713,6 +714,54 @@ bool8 S9xGSFixedColourWrite(void)
 	return TRUE;
 }
 
+/* Backdrop colour (CGRAM[0]) per scanline, mirroring fixed_line. HDMA sky
+ * gradients (e.g. Yoshi's Island title: 25-37 bands/frame) only rewrite
+ * CGRAM[0], which is transparent in every tile/sprite CLUT; noting the old
+ * backdrop colour avoids splitting the band and re-uploading CLUTs. */
+static uint16 backdrop_line[SNES_HEIGHT_EXTENDED + 1];
+static int backdrop_filled = 0;
+
+static inline uint16 backdrop_now(void)
+{
+	uint16 c = PPU.CGDATA[0];
+	return (uint16)BUILD_PIXEL(IPPU.XB[c & 0x1f], IPPU.XB[(c >> 5) & 0x1f], IPPU.XB[(c >> 10) & 0x1f]);
+}
+
+static void backdrop_fill(int upto) /* exclusive */
+{
+	if (upto > SNES_HEIGHT_EXTENDED + 1)
+		upto = SNES_HEIGHT_EXTENDED + 1;
+	uint16 c = backdrop_now();
+	for (int y = backdrop_filled; y < upto; y++)
+		backdrop_line[y] = c;
+	if (upto > backdrop_filled)
+		backdrop_filled = upto;
+}
+
+static void backdrop_rects_span(int x0, int x1, int y0, int y1, unsigned z, unsigned alpha, int abe)
+{
+	for (int y = y0; y < y1;)
+	{
+		int e = y + 1;
+		while (e < y1 && backdrop_line[e] == backdrop_line[y])
+			e++;
+		flat_rect(x0, y, x1, e, z, rgb8(backdrop_line[y]), alpha, abe);
+		y = e;
+	}
+}
+
+bool8 S9xGSBackdropWrite(void)
+{
+	if (!enabled || !vram || !frame_open || !ps2_gs_defer || ps2_gs_compare || !IPPU.RenderThisFrame)
+		return FALSE;
+	if (unsupported())
+		return FALSE;
+	if (backdrop_filled < (int)IPPU.PreviousLine)
+		backdrop_filled = IPPU.PreviousLine;
+	backdrop_fill(IPPU.CurrentLine);
+	return TRUE;
+}
+
 /* The window positions ($2126-$2129) of each scanline, the same way. HDMA
  * moves a window every few lines for spotlights and shaped shading; when
  * the windows mask no layer and only decide where colour math applies
@@ -920,8 +969,10 @@ void S9xGSScreen(bool8 sub)
 	{
 		if (band_hires)
 		{
-			unsigned c0 = rgb8(Settings.ForcedBackdrop ? Settings.ForcedBackdrop : IPPU.ScreenColors[0]);
-			flat_rect(0, GFX.StartY, 256, GFX.EndY + 1, 0, c0, 0, 0);
+			if (Settings.ForcedBackdrop)
+				flat_rect(0, GFX.StartY, 256, GFX.EndY + 1, 0, rgb8(Settings.ForcedBackdrop), 0, 0);
+			else
+				backdrop_rects_span(0, 256, GFX.StartY, GFX.EndY + 1, 0, 0, 0);
 		}
 		else
 			fixed_rects(GFX.StartY, GFX.EndY + 1, 0, 0);
@@ -2259,10 +2310,15 @@ static void backdrop(uint32 Left, uint32 Right, bool math)
 	if (screen_sub)
 		return; /* sub screen's backdrop was already filled in S9xGSScreen */
 	set_ztest(ZTST_GREATER);
-	unsigned c = Settings.ForcedBackdrop ? rgb8(Settings.ForcedBackdrop)
-					     : (GFX.ClipColors ? 0 : rgb8(IPPU.ScreenColors[0]));
-	flat_rect((int)Left * band_xscale, GFX.StartY, (int)Right * band_xscale, GFX.EndY + 1, 1, c,
-		  math ? 0x80 : 0x40, 0);
+	if (Settings.ForcedBackdrop || GFX.ClipColors)
+	{
+		unsigned c = Settings.ForcedBackdrop ? rgb8(Settings.ForcedBackdrop) : 0;
+		flat_rect((int)Left * band_xscale, GFX.StartY, (int)Right * band_xscale, GFX.EndY + 1, 1, c,
+			  math ? 0x80 : 0x40, 0);
+	}
+	else
+		backdrop_rects_span((int)Left * band_xscale, (int)Right * band_xscale, GFX.StartY, GFX.EndY + 1, 1,
+				    math ? 0x80 : 0x40, 0);
 }
 static void gs_backdrop_nomath(uint32, uint32 Left, uint32 Right)
 {
@@ -2366,6 +2422,9 @@ bool8 S9xGSBandBegin(void)
 	if (fixed_filled < (int)GFX.StartY)
 		fixed_filled = GFX.StartY;
 	fixed_fill(GFX.EndY + 1);
+	if (backdrop_filled < (int)GFX.StartY)
+		backdrop_filled = GFX.StartY;
+	backdrop_fill(GFX.EndY + 1);
 	if (win_filled < (int)GFX.StartY)
 		win_filled = GFX.StartY;
 	win_fill(GFX.EndY + 1);
@@ -3007,6 +3066,7 @@ void ps2_gs_frame_begin(bool overlay)
 	static int generation = -1;
 	frame_open = enabled && (vram = ps2_video_gs_vram()) != NULL;
 	fixed_filled = 0;
+	backdrop_filled = 0;
 	win_filled = 0;
 	if (frame_open && vram->generation != generation)
 	{

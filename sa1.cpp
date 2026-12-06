@@ -20,6 +20,10 @@ static void S9xSA1DMA (void);
 static void S9xSA1ReadVariableLengthData (bool8, bool8);
 
 
+#ifdef _EE
+bool8 sa1_hv_read = FALSE;
+#endif
+
 void S9xSA1Init (void)
 {
 	SA1.Cycles = 0;
@@ -75,7 +79,9 @@ void S9xSA1Init (void)
 	S9xSA1SetPCBase(SA1Registers.PBPC);
 
 #ifdef _MIPS_ARCH_R5900
+	extern void ps2_sa1_jit_reset(void);
 	ee_sa1_spad_src = NULL;
+	ps2_sa1_jit_reset();
 #endif
 	S9xSA1UnpackStatus();
 	S9xSA1FixCycles();
@@ -84,6 +90,7 @@ void S9xSA1Init (void)
 
 	CPU.IRQExternal = FALSE;
 #ifdef _EE
+	sa1_hv_read = FALSE;
 	S9xSA1IdleReset();
 #endif
 }
@@ -126,7 +133,9 @@ void S9xSA1PostLoadState (void)
 
 	S9xSA1SetPCBase(SA1Registers.PBPC);
 #ifdef _MIPS_ARCH_R5900
+	extern void ps2_sa1_jit_reset(void);
 	ee_sa1_spad_src = NULL;
+	ps2_sa1_jit_reset();
 #endif
 	S9xSA1UnpackStatus();
 	S9xSA1FixCycles();
@@ -134,6 +143,7 @@ void S9xSA1PostLoadState (void)
 	Memory.BWRAM = Memory.SRAM + (Memory.FillRAM[0x2224] & 0x1f) * 0x2000;
 	S9xSA1SetBWRAMMemMap(Memory.FillRAM[0x2225]);
 #ifdef _EE
+	sa1_hv_read = FALSE;
 	S9xSA1IdleReset();
 #endif
 #if 0
@@ -148,6 +158,10 @@ static void S9xSetSA1MemMap (uint32 which1, uint8 map)
 {
 #ifdef _EE
 	S9xSA1IdleReset();
+#endif
+#ifdef _MIPS_ARCH_R5900
+	extern void ps2_sa1_jit_reset(void);
+	ps2_sa1_jit_reset();
 #endif
 	int	start  = which1 * 0x100 + 0xc00;
 	int	start2 = which1 * 0x200;
@@ -210,6 +224,9 @@ uint8 S9xGetSA1 (uint32 address)
 			return ((Memory.FillRAM[0x2200] & 0x0f) | (Memory.FillRAM[0x2301] & 0xf0));
 
 		case 0x2302: // H counter (L)
+#ifdef _EE
+			sa1_hv_read = TRUE;
+#endif
 			SA1.HTimerIRQPos = SA1.HCounter / ONE_DOT_CYCLE;
 			SA1.VTimerIRQPos = SA1.VCounter;
 			return ((uint8)  SA1.HTimerIRQPos);

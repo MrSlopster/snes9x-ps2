@@ -18,6 +18,8 @@
 #include "ps2_idle.h"
 #include "ps2_jit.h"
 #include "ps2_smp_jit.h"
+#include "ps2_gsu_jit.h"
+#include "ps2_sa1_jit.h"
 #include "ps2_config.h"
 #include "ps2_dirs.h"
 #include <stdarg.h>
@@ -233,6 +235,10 @@ static void sampler_dump(void)
 		out("JIT blocks %u code %uB resets %u", ps2_jit_stat_blocks, ps2_jit_stat_bytes, ps2_jit_stat_resets);
 	if (ps2_smp_jit_enabled)
 		out("SMPJIT blocks %u code %uB resets %u", ps2_smp_jit_stat_blocks, ps2_smp_jit_stat_bytes, ps2_smp_jit_stat_resets);
+	if (ps2_gsu_jit_stat_blocks)
+		out("GSUJIT blocks %u code %uB resets %u", ps2_gsu_jit_stat_blocks, ps2_gsu_jit_stat_bytes, ps2_gsu_jit_stat_resets);
+	if (ps2_sa1_jit_stat_blocks)
+		out("SA1JIT blocks %u code %uB resets %u", ps2_sa1_jit_stat_blocks, ps2_sa1_jit_stat_bytes, ps2_sa1_jit_stat_resets);
 	out("PSAMP total %u other %u text %08x-%08x", samples_total, samples_other, text0, text1);
 	if (ps2_prof_sample_all)
 	{

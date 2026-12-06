@@ -404,6 +404,10 @@ bool8 S9xSA1CanBatchWait (void)
 	    SA1Registers.PCw < (uint16) sa1_known.s.pbpc &&
 	    sa1_known_inputs_match())
 		return TRUE;
+	extern bool8 sa1_hv_read;
+	if (!(Memory.FillRAM[0x2201] & 0xa0) && !(Memory.FillRAM[0x220a] & 0x60) &&
+	    !(Memory.FillRAM[0x2230] & 0x80) && !SA1.in_char_dma && !sa1_hv_read)
+		return TRUE;
 	return FALSE;
 }
 #endif
@@ -506,6 +510,13 @@ void S9xSA1MainLoop (void)
 
 	for (; SA1.Cycles < cycles && !(fillram[0x2200] & 0x60);)
 	{
+	#ifdef _MIPS_ARCH_R5900
+		extern int ps2_jit_enabled;
+		extern bool ps2_sa1_jit_exec(int32_t limit);
+		if (ps2_jit_enabled && !S9xSA1IdleLoopLive && SA1.PCBase &&
+		    (cycles - SA1.Cycles) >= 60 && ps2_sa1_jit_exec(cycles))
+			continue;
+	#endif
 	#ifdef DEBUGGER
 		if (SA1.Flags & TRACE_FLAG)
 			S9xSA1Trace();

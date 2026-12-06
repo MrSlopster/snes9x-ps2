@@ -586,7 +586,10 @@ static inline void REGISTER_2122 (uint8 Byte)
 	{
 		if ((Byte & 0x7f) != (PPU.CGDATA[PPU.CGADD] >> 8) || PPU.CGSavedByte != (uint8) (PPU.CGDATA[PPU.CGADD] & 0xff))
 		{
-			FLUSH_REDRAW();
+		#ifdef _EE
+			if (PPU.CGADD != 0 || !S9xGSBackdropWrite())
+		#endif
+				FLUSH_REDRAW();
 			PPU.CGDATA[PPU.CGADD] = (Byte & 0x7f) << 8 | PPU.CGSavedByte;
 			IPPU.ColorsChanged = TRUE;
 			IPPU.Red[PPU.CGADD] = IPPU.XB[PPU.CGSavedByte & 0x1f];

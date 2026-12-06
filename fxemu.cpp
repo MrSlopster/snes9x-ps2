@@ -27,6 +27,10 @@ void S9xInitSuperFX (void)
 
 void S9xResetSuperFX (void)
 {
+#ifdef _MIPS_ARCH_R5900
+	extern void ps2_gsu_jit_reset(void);
+	ps2_gsu_jit_reset();
+#endif
 	// FIXME: Snes9x only runs the SuperFX at the end of every line.
 	// 5823405 is a magic number that seems to work for most games.
     // only used when GSU Cycle Mode is disabled (see below)

@@ -15,6 +15,8 @@ extern "C" {
 #include "cpuexec.h"
 #include "getset.h"
 #include "ps2_jit.h"
+#include "ps2_gsu_jit.h"
+#include "ps2_sa1_jit.h"
 #include "ps2_idle.h"
 
 int ps2_jit_enabled = 1;
@@ -309,6 +311,8 @@ void ps2_jit_full_reset(void)
 {
 	memset(wram_page_hits, 0, sizeof(wram_page_hits));
 	memset(wram_block_quarantined, 0, sizeof(wram_block_quarantined));
+	ps2_gsu_jit_reset();
+	ps2_sa1_jit_reset();
 	ps2_jit_reset();
 }
 

@@ -188,15 +188,7 @@ void S9xMainLoop (void)
 		if (CPU.WaitingForInterrupt)
 		{
 #ifdef _EE
-			extern uint8 S9xSA1IdleLoopLive;
-			if (!sa1 || SA1.WaitingForInterrupt || S9xSA1IdleLoopLive)
-				ee_cpu_wai_step(sa1);
-			else
-			{
-				CPU.Cycles += ONE_CYCLE;
-				while (CPU.Cycles >= CPU.NextEvent)
-					S9xDoHEventProcessing();
-			}
+			ee_cpu_wai_step(sa1);
 #else
 			CPU.Cycles += ONE_CYCLE;
 			while (CPU.Cycles >= CPU.NextEvent)

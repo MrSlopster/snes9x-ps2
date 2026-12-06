@@ -212,6 +212,9 @@ bool8 S9xGSActive (void);       /* the GS renderer is on */
 /* $2132 is about to change: TRUE if the lines so far have been noted to
  * keep the old colour and the band can go on. */
 bool8 S9xGSFixedColourWrite (void);
+/* CGRAM[0] ($2122 with CGADD==0) is about to change: TRUE if the lines so far
+ * have been noted to keep the old backdrop colour and the band can go on. */
+bool8 S9xGSBackdropWrite (void);
 /* A window position ($2126-$2129) is about to change: TRUE if the windows
  * only shape the colour window just now, which the GS renderer keeps per
  * scanline, so that the band can go on. */

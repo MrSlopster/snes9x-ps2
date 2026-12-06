@@ -4021,14 +4021,15 @@ static void fx_sm_r15 (void)
  * Parameterizes the 16-way register/immediate opcode families instead of
  * dispatching through 450 indirect function pointers (~50 KB), keeping the
  * entire loop under ~4 KB in I-cache with pipe/status/flags/sreg/dreg in GPRs. */
-static __attribute__((noinline)) void ee_fx_run (uint32 budget)
+static __attribute__((noinline)) uint32 ee_fx_run_slice (uint32 start_cycles, uint32 step_limit, uint32 budget, int *out_clean)
 {
 	uint32	* const reg = GSU.avReg;
 	uint32	sreg = (uint32) (GSU.pvSreg - GSU.avReg);
 	uint32	dreg = (uint32) (GSU.pvDreg - GSU.avReg);
 	uint32	status = GSU.vStatusReg;
 	uint32	pipe = GSU.vPipe;
-	uint32	cycles = 0;
+	uint32	cycles = start_cycles;
+	uint32	last_fetch_pc = 0xFFFFFFFFu;
 	uint32	sign = GSU.vSign;
 	uint32	zero = GSU.vZero;
 	uint32	carry = GSU.vCarry;
@@ -4044,6 +4045,7 @@ static __attribute__((noinline)) void ee_fx_run (uint32 budget)
 
 	#define EE_FETCHPIPE() do { \
 		uint32 _pc = USEX16(reg[15]); \
+		last_fetch_pc = _pc; \
 		pipe = prg_bank[_pc]; \
 		uint32 _fca = USEX16(_pc - cbr); \
 		if (cache_active && _fca < 512) { \
@@ -4082,7 +4084,11 @@ static __attribute__((noinline)) void ee_fx_run (uint32 budget)
 			reg[15]++; \
 	} while (0)
 
-	while ((status & FLG_G) && cycles < budget)
+	while ((status & FLG_G) && cycles < budget &&
+	       (cycles < step_limit ||
+	        last_fetch_pc != USEX16(reg[15] - 1) ||
+	        (status & (FLG_ALT1 | FLG_ALT2 | FLG_B)) != 0 ||
+	        sreg != 0 || dreg != 0))
 	{
 		uint32	op = pipe;
 		EE_FETCHPIPE();
@@ -4098,6 +4104,7 @@ static __attribute__((noinline)) void ee_fx_run (uint32 budget)
 				status |= FLG_IRQ;
 			GSU.vPlotOptionReg = 0;
 			pipe = 1;
+			last_fetch_pc = 0xFFFFFFFFu;
 			EE_CLRFLAGS();
 			reg[15]++;
 			break;
@@ -4844,6 +4851,11 @@ static __attribute__((noinline)) void ee_fx_run (uint32 budget)
 	GSU.vCarry = carry;
 	GSU.vOverflow = ov;
 	GSU.vCacheMask = cache_mask;
+	if (out_clean)
+		*out_clean = (last_fetch_pc == USEX16(reg[15] - 1) &&
+		              (status & (FLG_ALT1 | FLG_ALT2 | FLG_B)) == 0 &&
+		              sreg == 0 && dreg == 0);
+	return cycles;
 }
 #endif
 
@@ -4851,8 +4863,51 @@ uint32 fx_run (uint32 nInstructions)
 {
 	if (GSU.bCycleMode)
 	{
+#ifdef _MIPS_ARCH_R5900
+		extern int ps2_jit_enabled;
+		extern uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean);
+		if (ps2_jit_enabled)
+		{
+			uint32 cycles = 0;
+			int clean = 0;
+			while ((GSU.vStatusReg & FLG_G) && cycles < nInstructions)
+			{
+				bool jit_stalled = false;
+				if (clean)
+				{
+					uint32 after = ps2_gsu_jit_exec(cycles, nInstructions, &clean);
+					if (after > cycles)
+					{
+						cycles = after;
+						if (!(GSU.vStatusReg & FLG_G) || cycles >= nInstructions)
+							break;
+						if (clean)
+							continue;
+					}
+					else
+						jit_stalled = true;
+				}
+				uint32 bank = GSU.vPrgBankReg & 0x7Fu;
+				uint32 rem = nInstructions - cycles;
+				uint32 step_limit;
+				if (bank >= 0x70u && bank <= 0x73u)
+					step_limit = nInstructions;
+				else if (jit_stalled && rem <= 256u)
+					step_limit = nInstructions;
+				else if (jit_stalled)
+					step_limit = cycles + 16u;
+				else
+					step_limit = (rem <= 32u) ? nInstructions : (cycles + 1u);
+				if (step_limit > nInstructions)
+					step_limit = nInstructions;
+				cycles = ee_fx_run_slice(cycles, step_limit, nInstructions, &clean);
+			}
+			GSU.vCycles = cycles;
+			return (0);
+		}
+#endif
 #ifdef _EE
-		ee_fx_run(nInstructions);
+		ee_fx_run_slice(0, nInstructions, nInstructions, NULL);
 		return (0);
 #else
 		// nInstructions is a master-cycle budget in this mode; each FX_STEP
