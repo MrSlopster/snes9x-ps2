@@ -27,6 +27,7 @@ extern "C" {
 uint32_t ps2_gsu_jit_stat_blocks = 0;
 uint32_t ps2_gsu_jit_stat_bytes = 0;
 uint32_t ps2_gsu_jit_stat_resets = 0;
+uint32_t ps2_gsu_clean_key = 0xFFFFFFFFu;
 
 #ifdef _MIPS_ARCH_R5900
 
@@ -161,6 +162,7 @@ static bool gsu_ensure_alloc(void)
 
 void ps2_gsu_jit_reset(void)
 {
+	ps2_gsu_clean_key = 0xFFFFFFFFu;
 	if (!gsu_ready)
 		return;
 	memset(gsu_sets, 0, GSU_SETS * sizeof(*gsu_sets));
@@ -402,27 +404,34 @@ struct GsuCompileCtx
 		/* reg_c holds color byte (low 8 bits) in R_T0 (clobbers R_T0, R_T1, R_T2, R_T3) */
 		e.andi(R_T0, reg_c, 0xFF);
 		e.lw(R_T1, (int)offsetof(FxRegs_s, vPlotOptionReg), R_S0);
-		/* Fast path: neither PLOT_HIGHNIBBLE nor PLOT_FREEZEHIGH set (~52% of Yoshi, 100% sfx_bench) */
+		/* Fast path 1: neither PLOT_HIGHNIBBLE nor PLOT_FREEZEHIGH (~52% Yoshi, 100% sfx_bench) */
 		e.andi(R_T2, R_T1, PLOT_HIGHNIBBLE | PLOT_FREEZEHIGH);
 		uint32_t *br_fast = e.beq(R_T2, R_ZERO);
 		e.andi(R_T2, R_T1, PLOT_HIGHNIBBLE);
-		/* if (por & PLOT_HIGHNIBBLE (0x08)) c = (c & 0xf0) | (c >> 4); */
-		uint32_t *br_hi = e.beq(R_T2, R_ZERO);
-		e.andi(R_T2, R_T1, PLOT_FREEZEHIGH);
-		e.andi(R_T3, R_T0, 0xF0);
-		e.srl(R_T1, R_T0, 4);
-		e.or_(R_T0, R_T3, R_T1);
+		/* Fast path 2 (fallthrough!): PLOT_FREEZEHIGH only (~48% Yoshi) -> 0 taken branches */
+		uint32_t *br_hi = e.bne(R_T2, R_ZERO);
+		e.lw(R_T3, (int)offsetof(FxRegs_s, vColorReg), R_S0);
+		e.andi(R_T3, R_T3, 0xF0);
+		e.andi(R_T0, R_T0, 0x0F);
+		e.or_(R_T0, R_T3, R_T0);
+		uint32_t *br_done = e.beq(R_ZERO, R_ZERO);
+		e.sw(R_T0, (int)offsetof(FxRegs_s, vColorReg), R_S0);
+		/* Cold path: PLOT_HIGHNIBBLE set */
 		e.patch_br(br_hi);
-		/* if (por & PLOT_FREEZEHIGH (0x04)) vColorReg = (vColorReg & 0xf0) | (c & 0x0f); */
-		uint32_t *br_frz = e.beq(R_T2, R_ZERO);
+		e.andi(R_T3, R_T0, 0xF0);
+		e.srl(R_T2, R_T0, 4);
+		e.or_(R_T0, R_T3, R_T2);
+		e.andi(R_T2, R_T1, PLOT_FREEZEHIGH);
+		uint32_t *br_nofrz = e.beq(R_T2, R_ZERO);
 		e.nop();
 		e.lw(R_T3, (int)offsetof(FxRegs_s, vColorReg), R_S0);
 		e.andi(R_T3, R_T3, 0xF0);
 		e.andi(R_T0, R_T0, 0x0F);
 		e.or_(R_T0, R_T3, R_T0);
-		e.patch_br(br_frz);
+		e.patch_br(br_nofrz);
 		e.patch_br(br_fast);
 		e.sw(R_T0, (int)offsetof(FxRegs_s, vColorReg), R_S0);
+		e.patch_br(br_done);
 	}
 
 	/* Peek ahead in the current block: true iff the next non-prefix opcode

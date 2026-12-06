@@ -279,6 +279,10 @@ struct Sa1Emit
 	inline void sltu(int d, int s, int t) { rtype(s, t, d, 0, 0x2B); }
 	inline void sll(int d, int t, int sa) { rtype(0, t, d, sa, 0x00); }
 	inline void srl(int d, int t, int sa) { rtype(0, t, d, sa, 0x02); }
+	inline void sra(int d, int t, int sa) { rtype(0, t, d, sa, 0x03); }
+	inline void sllv(int d, int t, int s) { rtype(s, t, d, 0, 0x04); }
+	inline void mult(int s, int t) { rtype(s, t, 0, 0, 0x18); }
+	inline void mflo(int d) { rtype(0, 0, d, 0, 0x12); }
 	inline void addiu(int t, int s, int imm) { itype(0x09, s, t, imm); }
 	inline void sltiu(int t, int s, int imm) { itype(0x0B, s, t, imm); }
 	inline void andi(int t, int s, int imm) { itype(0x0C, s, t, imm); }
@@ -286,6 +290,7 @@ struct Sa1Emit
 	inline void xori(int t, int s, int imm) { itype(0x0E, s, t, imm); }
 	inline void lui(int t, int imm) { itype(0x0F, 0, t, imm); }
 
+	inline void lh(int t, int off, int b) { itype(0x21, b, t, off); }
 	inline void lbu(int t, int off, int b) { itype(0x24, b, t, off); }
 	inline void lhu(int t, int off, int b) { itype(0x25, b, t, off); }
 	inline void lw(int t, int off, int b) { itype(0x23, b, t, off); }
@@ -340,6 +345,7 @@ struct Sa1Ctx
 	bool dl_nz;
 	bool dec;
 	bool d_zero;
+	bool db_zero;
 	uint16_t start_pc;
 	uint16_t pc;
 	uint32_t *body_top;
@@ -1009,6 +1015,7 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 	c.dl_nz = ((tag_hi >> 26) & 1u) != 0;
 	c.dec = ((tag_hi >> 27) & 1u) != 0;
 	c.d_zero = ((tag_hi >> 28) & 1u) != 0;
+	c.db_zero = ((tag_hi >> 29) & 1u) != 0;
 	c.start_pc = start_pc;
 	c.pc = start_pc;
 
@@ -1023,6 +1030,11 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 
 	while (!c.e.overflow && insns < SA1_MAX_INSNS && c.num_stubs < 14)
 	{
+		/* Keep per-block worst-case cycle budget modest so scanline slices
+		 * don't dump 200+ cycles into the C++ interpreter tail on every H-event. */
+		if (insns >= 6 && c.cur_worst_cyc >= 144)
+			break;
+
 		/* Stop before crossing 4 KB MEMMAP block boundary (stay >= 4 bytes from end) */
 		if ((c.pc & MEMMAP_MASK) >= MEMMAP_BLOCK_SIZE - 4u)
 			break;
@@ -1133,6 +1145,100 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 					}
 					c.pc = (uint16_t)(c.pc + 2u);
 				}
+				else if (am == Sa1Ctx::AM_ABS && !c.m8 && c.db_zero &&
+				         (c.u16((uint16_t)(c.pc + 1u)) == 0x2251u || c.u16((uint16_t)(c.pc + 1u)) == 0x2253u) &&
+				         SA1.WriteMap[0x2] == (uint8 *)CMemory::MAP_PPU)
+				{
+					/* Inline 16-bit STA $2251 (MA) / $2253 (MB -> HW signed 16x16 mul) */
+					uint16_t imm = c.u16((uint16_t)(c.pc + 1u));
+					uint16_t npc = (uint16_t)(c.pc + 3u);
+					c.wrote_mem = true;
+					c.add_cyc_emit(4);
+					c.e.ori(R_T8, R_ZERO, (int)offsetof(SSA1, BWRAM));
+					c.e.addu(R_T8, R_S7, R_T8);
+					if (imm == 0x2251u)
+					{
+						c.e.srl(R_T9, R_S2, 8);
+						c.e.sb(R_T9, SPR_SA1_OPENBUS, R_S6);
+						c.e.sb(R_S2, -0x0DAF, R_FP);
+						c.e.sb(R_T9, -0x0DAE, R_FP);
+						c.e.sh(R_S2, (int)(offsetof(SSA1, op1) - offsetof(SSA1, BWRAM)), R_T8);
+					}
+					else
+					{
+						c.e.lw(R_T9, (int)(offsetof(SSA1, arithmetic_op) - offsetof(SSA1, BWRAM)), R_T8);
+						uint32_t *br_slow = c.e.bne(R_T9, R_ZERO);
+						c.e.srl(R_T9, R_S2, 8);
+						c.e.sb(R_T9, SPR_SA1_OPENBUS, R_S6);
+						c.e.sb(R_S2, -0x0DAD, R_FP);
+						c.e.sb(R_T9, -0x0DAC, R_FP);
+						c.e.lh(R_T0, (int)(offsetof(SSA1, op1) - offsetof(SSA1, BWRAM)), R_T8);
+						c.e.sll(R_T1, R_S2, 16);
+						c.e.sra(R_T1, R_T1, 16);
+						c.e.mult(R_T0, R_T1);
+						c.e.mflo(R_T0);
+						c.e.sra(R_T1, R_T0, 31);
+						c.e.sw(R_T0, (int)(offsetof(SSA1, sum) - offsetof(SSA1, BWRAM)), R_T8);
+						c.e.sw(R_T1, (int)(offsetof(SSA1, sum) - offsetof(SSA1, BWRAM) + 4), R_T8);
+						c.e.sh(R_ZERO, (int)(offsetof(SSA1, op2) - offsetof(SSA1, BWRAM)), R_T8);
+						uint32_t *br_done = c.e.beq(R_ZERO, R_ZERO);
+						c.e.nop();
+						c.e.patch_br(br_slow);
+						c.e.li16(R_A0, 0x2253u);
+						c.e.move(R_A1, R_S2);
+						c.e.li16(R_A2, 0);
+						c.e.jal((const void *)ps2_sa1_w16);
+						c.e.li16(R_A3, npc);
+						c.e.patch_br(br_done);
+					}
+					c.pc = npc;
+				}
+				else if ((am == Sa1Ctx::AM_LONG || am == Sa1Ctx::AM_LONGX) && c.m8 &&
+				         ((c.u24((uint16_t)(c.pc + 1u)) >> 16) >= 0x60u) &&
+				         ((c.u24((uint16_t)(c.pc + 1u)) >> 16) <= (am == Sa1Ctx::AM_LONG ? 0x6Fu : 0x6Eu)) &&
+				         SA1.WriteMap[c.u24((uint16_t)(c.pc + 1u)) >> 12] == (uint8 *)CMemory::MAP_BWRAM_BITMAP)
+				{
+					/* Inline 8-bit 4bpp MAP_BWRAM_BITMAP ($60..$6E) write into Memory.SRAM */
+					uint32_t imm = c.u24((uint16_t)(c.pc + 1u));
+					uint16_t npc = (uint16_t)(c.pc + 4u);
+					c.wrote_mem = true;
+					c.add_cyc_emit(6);
+					c.e.li24(R_T0, imm);
+					if (am == Sa1Ctx::AM_LONGX)
+						c.e.addu(R_T0, R_T0, R_S3);
+					c.e.ori(R_T8, R_ZERO, (int)offsetof(SSA1, BWRAM));
+					c.e.addu(R_T8, R_S7, R_T8);
+					c.e.lbu(R_T9, (int)(offsetof(SSA1, VirtualBitmapFormat) - offsetof(SSA1, BWRAM)), R_T8);
+					c.e.li16(R_AT, 2);
+					uint32_t *br_slow = c.e.beq(R_T9, R_AT);
+					c.e.sb(R_S2, SPR_SA1_OPENBUS, R_S6);
+					c.e.srl(R_T1, R_T0, 1);
+					c.e.lui(R_T2, 0x0003);
+					c.e.ori(R_T2, R_T2, 0xFFFF);
+					c.e.and_(R_T1, R_T1, R_T2);
+					c.e.lw(R_T8, 24, R_SP);
+					c.e.addu(R_T1, R_T8, R_T1);
+					c.e.andi(R_T2, R_T0, 1);
+					c.e.sll(R_T2, R_T2, 2);
+					c.e.li16(R_T8, 15);
+					c.e.sllv(R_T8, R_T8, R_T2);
+					c.e.nor(R_T8, R_T8, R_ZERO);
+					c.e.andi(R_T9, R_S2, 15);
+					c.e.sllv(R_T9, R_T9, R_T2);
+					c.e.lbu(R_T0, 0, R_T1);
+					c.e.and_(R_T0, R_T0, R_T8);
+					c.e.or_(R_T0, R_T0, R_T9);
+					c.e.sb(R_T0, 0, R_T1);
+					uint32_t *br_done = c.e.beq(R_ZERO, R_ZERO);
+					c.e.nop();
+					c.e.patch_br(br_slow);
+					c.e.move(R_A0, R_T0);
+					c.e.move(R_A1, R_S2);
+					c.e.jal((const void *)ps2_sa1_w8);
+					c.e.li16(R_A2, npc);
+					c.e.patch_br(br_done);
+					c.pc = npc;
+				}
 				else if ((am == Sa1Ctx::AM_LONG || am == Sa1Ctx::AM_LONGX) &&
 				         ((c.u24((uint16_t)(c.pc + 1u)) >> 16) >= 0x40u) &&
 				         ((c.u24((uint16_t)(c.pc + 1u)) >> 16) <= (am == Sa1Ctx::AM_LONG ? 0x4Fu : 0x4Eu)) &&
@@ -1198,6 +1304,31 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 					}
 					c.emit_alu_a(alu_map[alu_idx]);
 					c.pc = (uint16_t)(c.pc + 2u);
+				}
+				else if (am == Sa1Ctx::AM_ABS && !c.m8 && c.db_zero &&
+				         c.u16((uint16_t)(c.pc + 1u)) == 0x2306u &&
+				         SA1.Map[0x2] == (uint8 *)CMemory::MAP_PPU)
+				{
+					/* Inline 16-bit read $2306/$2307 (SA1.sum low 16 bits) */
+					c.add_cyc_emit(8); /* AM_ABS(12) + MAP_PPU 16-bit read(12) */
+					c.e.ori(R_T8, R_ZERO, (int)offsetof(SSA1, BWRAM));
+					c.e.addu(R_T8, R_S7, R_T8);
+					c.e.lhu(R_V0, (int)(offsetof(SSA1, sum) - offsetof(SSA1, BWRAM)), R_T8);
+					c.e.srl(R_AT, R_V0, 8);
+					c.e.sb(R_AT, SPR_SA1_OPENBUS, R_S6);
+					c.emit_alu_a(alu_map[alu_idx]);
+					c.pc = (uint16_t)(c.pc + 3u);
+				}
+				else if (am == Sa1Ctx::AM_ABS && c.m8 && c.db_zero &&
+				         c.u16((uint16_t)(c.pc + 1u)) == 0x230Cu &&
+				         SA1.Map[0x2] == (uint8 *)CMemory::MAP_PPU)
+				{
+					/* Inline 8-bit read $230C (VLD low byte) */
+					c.add_cyc_emit(6); /* AM_ABS(12) + MAP_PPU 8-bit read(6) */
+					c.e.lbu(R_V0, -0x0CF4, R_FP);
+					c.e.sb(R_V0, SPR_SA1_OPENBUS, R_S6);
+					c.emit_alu_a(alu_map[alu_idx]);
+					c.pc = (uint16_t)(c.pc + 3u);
 				}
 				else
 				{
@@ -1683,6 +1814,10 @@ static const Sa1JitEntry *sa1_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			c.e.sw(R_T0, (int)offsetof(SSA1, ShiftedDB), R_S7);
 			c.set_zn8(R_V0);
 			c.pc++;
+			/* DB may change: exit cleanly so next block uses updated db_zero tag */
+			c.e.j((const void *)ps2_sa1_jit_exit_pc);
+			c.e.li16(R_A0, c.pc);
+			ended = true;
 			break;
 
 		/* Conditional branches + BRA */
@@ -1944,7 +2079,8 @@ int ps2_sa1_jit_exec(int32_t limit)
 	uint32_t dl = (SA1Registers.DL != 0) ? 1u : 0u;
 	uint32_t dec = SA1CheckDecimal() ? 1u : 0u;
 	uint32_t d0 = (SA1Registers.D.W == 0) ? 1u : 0u;
-	uint32_t tag_hi = 0x80000000u | (d0 << 28) | (dec << 27) | (dl << 26) | (x8 << 25) | (m8 << 24) | (pb << 16);
+	uint32_t db0 = (SA1Registers.DB == 0) ? 1u : 0u;
+	uint32_t tag_hi = 0x80000000u | (db0 << 29) | (d0 << 28) | (dec << 27) | (dl << 26) | (x8 << 25) | (m8 << 24) | (pb << 16);
 	uint32_t tag = tag_hi | pc0;
 
 	const Sa1JitEntry *ent = sa1_lookup(tag);
@@ -1978,7 +2114,17 @@ int ps2_sa1_jit_exec(int32_t limit)
 		S9xSA1SetPCBase(SA1Registers.PBPC);
 
 	if (SA1.Cycles != cyc_before)
+	{
+		/* Avoid redundant re-entry when exiting at the scanline tail */
+		if (SA1.Cycles < limit && !((SA1Registers.PCw ^ pc0) & ~MEMMAP_MASK) &&
+		    SA1Registers.PL == p_before && SA1Registers.DB == (db0 ? 0u : SA1Registers.DB))
+		{
+			const Sa1JitEntry *nxt = sa1_lookup(tag_hi | SA1Registers.PCw);
+			if (nxt && nxt->code != SA1_REJECT && SA1.Cycles + nxt->max_cyc >= limit)
+				return -1;
+		}
 		return 1;
+	}
 	return -1;
 }
 

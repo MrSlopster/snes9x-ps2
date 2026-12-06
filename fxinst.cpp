@@ -4865,11 +4865,20 @@ uint32 fx_run (uint32 nInstructions)
 	{
 #ifdef _MIPS_ARCH_R5900
 		extern int ps2_jit_enabled;
+		extern uint32_t ps2_gsu_clean_key;
 		extern uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean);
 		if (ps2_jit_enabled)
 		{
 			uint32 cycles = 0;
-			int clean = 0;
+			uint32 entry_key = ((GSU.vPrgBankReg & 0xFFu) << 24) |
+			                   ((GSU.vPipe & 0xFFu) << 16) |
+			                   (GSU.avReg[15] & 0xFFFFu);
+			int clean = (ps2_gsu_clean_key == entry_key &&
+			             !(GSU.vStatusReg & (FLG_ALT1 | FLG_ALT2 | FLG_B)) &&
+			             GSU.pvSreg == &GSU.avReg[0] &&
+			             GSU.pvDreg == &GSU.avReg[0] &&
+			             GSU.pvPrgBank != NULL &&
+			             GSU.vPipe == GSU.pvPrgBank[(GSU.avReg[15] - 1u) & 0xFFFFu]) ? 1 : 0;
 			while ((GSU.vStatusReg & FLG_G) && cycles < nInstructions)
 			{
 				bool jit_stalled = false;
@@ -4902,6 +4911,12 @@ uint32 fx_run (uint32 nInstructions)
 					step_limit = nInstructions;
 				cycles = ee_fx_run_slice(cycles, step_limit, nInstructions, &clean);
 			}
+			if (clean && (GSU.vStatusReg & FLG_G))
+				ps2_gsu_clean_key = ((GSU.vPrgBankReg & 0xFFu) << 24) |
+				                    ((GSU.vPipe & 0xFFu) << 16) |
+				                    (GSU.avReg[15] & 0xFFFFu);
+			else
+				ps2_gsu_clean_key = 0xFFFFFFFFu;
 			GSU.vCycles = cycles;
 			return (0);
 		}

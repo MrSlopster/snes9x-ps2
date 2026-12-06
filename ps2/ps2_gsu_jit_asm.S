@@ -395,30 +395,29 @@ ps2_gsu_plot_mode1:
 	beq	$at, $zero, .Lplot_done
 	andi	$8, $8, 0xFF
 .Lp1_addr:
+	/* Interleave Y-table, X-table, and 4-plane LUT loads for R5900 dual-issue */
 	srl	$10, $9, 3
+	srl	$14, $8, 3
 	sll	$10, $10, 2
+	sll	$14, $14, 2
 	addu	$10, $s0, $10
+	addu	$14, $s0, $14
 	lw	$11, OFF_APVSCREEN($10)
-	srl	$10, $8, 3
-	sll	$10, $10, 2
-	addu	$10, $s0, $10
-	lw	$12, OFF_X($10)
-	andi	$9, $9, 7
-	sll	$9, $9, 1
-	addu	$11, $11, $12
-	addu	$11, $11, $9		/* a16 */
-
-	/* Load both plane-pair masks via 1 word load from 64-byte table, interleaved with tile loads */
+	lw	$12, OFF_X($14)
 	lui	$24, %hi(.Lgsu_plot_pmask4)
 	addiu	$24, $24, %lo(.Lgsu_plot_pmask4)
 	andi	$25, $13, 0x0F
 	sll	$25, $25, 2
 	addu	$25, $24, $25
+	andi	$9, $9, 7
+	sll	$9, $9, 1
+	addu	$11, $11, $12
 	lw	$25, 0($25)
-	lhu	$10, 0($11)
-	lhu	$12, 16($11)
+	addu	$11, $11, $9		/* a16 */
 	andi	$8, $8, 7
 	ori	$14, $zero, 0x8080
+	lhu	$10, 0($11)
+	lhu	$12, 16($11)
 	srlv	$14, $14, $8		/* m (upper 16 bits = 0) */
 	nor	$15, $14, $zero		/* ~m */
 	srl	$24, $25, 16		/* planes 2-3 */

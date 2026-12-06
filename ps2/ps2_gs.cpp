@@ -1156,6 +1156,186 @@ bool8 S9xGSDrawOBJS(int D)
 		const uint8 clip_flag = !(dm & 1) ? 0x10 : 0;
 		const bool clip_allows_math = en_math && (dm & 2) != 0;
 
+		/* Fast path: when no sprite/tile overflow occurs in this band and
+		 * OAM priority is standard FirstSprite rotation, walk sprites once
+		 * back-to-front and emit multi-scanline (up to 8px tall) GS sprites
+		 * directly without buffering 8x1 strips in obj_recs[]. */
+		bool fast_direct = !IPPU.InterlaceOBJ &&
+		                   (!PPU.OAMPriorityRotation || !(PPU.OAMFlip & PPU.OAMAddr & 1));
+		if (fast_direct && GFX.OBJLines[GFX.EndY].RTOFlags != 0)
+		{
+			for (uint32 Y = GFX.StartY; Y <= GFX.EndY; Y++)
+			{
+				if (GFX.OBJLines[Y].Tiles < 0 || GFX.OBJLines[Y].OBJ[sprite_limit - 1].Sprite >= 0)
+				{
+					fast_direct = false;
+					break;
+				}
+			}
+		}
+
+		if (__builtin_expect(fast_direct, 1))
+		{
+			static const uint8 obj_sh[8] = { 8, 8, 8, 16, 16, 32, 32, 32 };
+			static const uint8 obj_lh[8] = { 16, 32, 64, 32, 64, 64, 64, 32 };
+			const unsigned sz_idx = PPU.OBJSizeSelect & 7u;
+			const int SmallHeight = obj_sh[sz_idx];
+			const int LargeHeight = obj_lh[sz_idx];
+			const u64 base_tex0 = a.tex0;
+			const int clut0 = vram->clut[0] >> 6;
+			const unsigned rgb_c = !(dm & 1) ? 0u : 0x808080u;
+			const int band_y0 = (int)GFX.StartY;
+			const int band_y1 = (int)GFX.EndY;
+			const uint8 FirstSprite = PPU.FirstSprite;
+			uint8 S = (FirstSprite - 1) & 0x7f;
+			bool emitted_any = false;
+
+			for (int cnt = 0; cnt < 128; cnt++, S = (S - 1) & 0x7f)
+			{
+				const int w_spr = GFX.OBJWidths[S];
+				const int X_raw = PPU.OBJ[S].HPos;
+				if (X_raw == -256 || X_raw <= -w_spr || X_raw >= 256)
+					continue;
+				if (X_raw >= c_right || X_raw + w_spr <= c_left)
+					continue;
+
+				const int h_spr = PPU.OBJ[S].Size ? LargeHeight : SmallHeight;
+				const int vp = PPU.OBJ[S].VPos & 0xff;
+				int seg_y0[2], seg_y1[2], seg_l0[2], nseg = 0;
+				if (vp + h_spr <= 256)
+				{
+					int y0 = (vp > band_y0) ? vp : band_y0;
+					int y1 = (vp + h_spr - 1 < band_y1) ? (vp + h_spr - 1) : band_y1;
+					if (y0 <= y1)
+					{
+						seg_y0[0] = y0; seg_y1[0] = y1; seg_l0[0] = y0 - vp;
+						nseg = 1;
+					}
+				}
+				else
+				{
+					if (vp <= band_y1)
+					{
+						int y0 = (vp > band_y0) ? vp : band_y0;
+						if (y0 <= band_y1)
+						{
+							seg_y0[nseg] = y0; seg_y1[nseg] = band_y1; seg_l0[nseg] = y0 - vp;
+							nseg++;
+						}
+					}
+					int wrap_end = vp + h_spr - 257;
+					if (band_y0 <= wrap_end)
+					{
+						int y1 = (wrap_end < band_y1) ? wrap_end : band_y1;
+						if (band_y0 <= y1)
+						{
+							seg_y0[nseg] = band_y0; seg_y1[nseg] = y1; seg_l0[nseg] = 256 - vp + band_y0;
+							nseg++;
+						}
+					}
+				}
+				if (!nseg)
+					continue;
+
+				if (!emitted_any)
+				{
+					set_ztest(ZTST_ALWAYS);
+					emitted_any = true;
+				}
+
+				const uint8 pal = PPU.OBJ[S].Palette;
+				const uint8 z = (uint8)(D + PPU.OBJ[S].Priority * 4);
+				const bool vflip = PPU.OBJ[S].VFlip != 0;
+				const bool hflip = PPU.OBJ[S].HFlip != 0;
+				const int cbp = clut0 + (8 + (pal & 7));
+				const u64 tex0 = base_tex0 | ((u64)cbp << 37);
+				const unsigned alpha = (sub || (clip_allows_math && (pal & 4))) ? 0x80u : 0x40u;
+				const u64 rgbaq = (u64)rgb_c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+				const int name_hi = PPU.OBJ[S].Name & 0x100;
+				const int name_row0 = PPU.OBJ[S].Name & 0xf0;
+				const int tile_x0 = hflip ? ((PPU.OBJ[S].Name + (w_spr >> 3) - 1) & 0x0f) : (PPU.OBJ[S].Name & 0x0f);
+				const int tile_inc = hflip ? -1 : 1;
+				const uint32 name_off = name_hi ? name_sel : 0u;
+
+				for (int sg = 0; sg < nseg; sg++)
+				{
+					int y = seg_y0[sg];
+					const int y_end = seg_y1[sg];
+					int line = seg_l0[sg];
+					while (y <= y_end)
+					{
+						const int l_in_tile = line & 7;
+						int dy = 8 - l_in_tile;
+						if (y + dy - 1 > y_end)
+							dy = y_end - y + 1;
+						const int eff_line = vflip ? (line ^ (w_spr - 1)) : line;
+						const int base_tile = (((eff_line << 1) + name_row0) & 0xf0) | name_hi;
+						int TileX = tile_x0;
+						int X = X_raw;
+						const int X_end = X_raw + w_spr;
+						for (; X < X_end; TileX = (TileX + tile_inc) & 0x0f, X += 8)
+						{
+							if (X >= c_right)
+								break;
+							if (X + 8 <= c_left)
+								continue;
+							const int x0 = (X < c_left) ? c_left : X;
+							const int x1 = (X + 8 > c_right) ? c_right : (X + 8);
+							const int sp_px = x0 - X;
+							const int w = x1 - x0;
+							const uint32 Tile = (uint32)(base_tile | TileX);
+							const uint32 TileAddr = (tile_addr_base + (Tile << 5) + name_off) & 0xffff;
+							const uint32 n = TileAddr >> 5;
+							uint8 bf = buffered[n];
+							if (__builtin_expect(!bf, 0))
+							{
+								bf = S9xConvertTile4(&buf[n << 6], TileAddr, Tile);
+								buffered[n] = bf;
+							}
+							if (bf == BLANK_TILE)
+								continue;
+							if (__builtin_expect(!valid[n], 0))
+								tile_upload(a, n, &buf[n << 6]);
+							const unsigned q = (n + (n >> 6) + 1) >> 6;
+							const unsigned r = n - (q << 6) + q;
+							const int tx = (int)(8 + (r << 3));
+							const int ty = (int)(8 + (q << 3));
+							int u0, u1, v0, v1;
+							if (hflip)
+							{
+								u0 = (tx + 7 - sp_px) * 16 + 8;
+								u1 = u0 - w * 16;
+							}
+							else
+							{
+								u0 = (tx + sp_px) * 16 + 8;
+								u1 = u0 + w * 16;
+							}
+							if (vflip)
+							{
+								v0 = (ty + 7 - l_in_tile) * 16 + 8;
+								v1 = v0 - dy * 16;
+							}
+							else
+							{
+								v0 = (ty + l_in_tile) * 16 + 8;
+								v1 = v0 + dy * 16;
+							}
+							ps2_gs_stats.tiles++;
+							tile_emit(tex0, rgbaq,
+							          (u64)GS_SET_UV(u0, v0), xyz(x0 * xs, y, z),
+							          (u64)GS_SET_UV(u1, v1), xyz(x1 * xs, y + dy, z));
+						}
+						y += dy;
+						line += dy;
+					}
+				}
+			}
+			if (emitted_any)
+				run_close();
+			return TRUE;
+		}
+
 		for (uint32 Y = GFX.StartY; Y <= GFX.EndY; Y++)
 		{
 			int I = 0;
