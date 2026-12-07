@@ -273,15 +273,38 @@ ps2_gsu_jit_chain:
 	addiu	$9, $9, 32
 .Lgsu_hit:
 	lw	$25, 4($9)		/* ent->code */
+	lui	$10, 0x1000		/* bit 28 = cache_active */
+	and	$10, $fp, $10
+	beq	$10, $zero, .Lgsu_go
+	lw	$11, 8($9)		/* ent->meta (0 for GSU_REJECT -> nlines=0) */
+	andi	$10, $11, 0x0FFF	/* min_line */
+	srl	$12, $a0, 4		/* target_pc >> 4 */
+	bne	$10, $12, .Lgsu_go
+	srl	$11, $11, 12
+	andi	$11, $11, 0xFF		/* nlines */
+	addiu	$11, $11, -1
+	bne	$11, $zero, .Lgsu_go
+	nop
+	addiu	$25, $25, 48		/* skip 12-word inline cache check! */
+.Lgsu_go:
 	jr	$25
 	nop
 
-/* Lazy direct-block-link trampoline:
- *   Called via:  jal ps2_gsu_jit_link_tramp; ori $a0, $zero, target_pc
- *   So $ra - 8 points to the `jal` instruction to patch into `j target_code; nop`. */
+/* Lazy direct-block-link trampolines:
+ *   Called via:  jal ps2_gsu_jit_link_tramp[_chk]; ori $a0, $zero, target_pc
+ *   So $ra - 8 points to the `jal` instruction to patch into `j target_code; nop`.
+ *   _chk passes line_verified=1 so 1-line targets jump past their cache check! */
+	.globl ps2_gsu_jit_link_tramp_chk
+	.align 4
+ps2_gsu_jit_link_tramp_chk:
+	b	.Llink_tramp_common
+	ori	$a3, $zero, 1
+
 	.globl ps2_gsu_jit_link_tramp
 	.align 4
 ps2_gsu_jit_link_tramp:
+	move	$a3, $zero
+.Llink_tramp_common:
 	addiu	$sp, $sp, -32
 	sd	$ra, 24($sp)
 	sw	$a0, 16($sp)		/* save target_pc */

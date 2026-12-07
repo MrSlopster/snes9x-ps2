@@ -1083,7 +1083,7 @@ void S9xGSOBJBegin(void)
 	}
 }
 
-static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u64 xyz1)
+static __attribute__((noinline)) void tile_emit_setup(u64 tex0, u64 rgbaq)
 {
 	if (stream_prim_flat)
 	{
@@ -1121,10 +1121,17 @@ static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u6
 		sp += 2;
 		run_count = 0;
 	}
+}
+
+static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u64 xyz1)
+{
+	if (__builtin_expect(stream_prim_flat || tex0 != stream_tex0 || rgbaq != stream_rgbaq ||
+			     !stream_prim_sprite || !run_tag, 0))
+		tile_emit_setup(tex0, rgbaq);
 	sq_pair(sp + 0, uv0, xyz0);
 	sq_pair(sp + 2, uv1, xyz1);
 	sp += TILE_REGS;
-	if (++run_count == 0x7FFF || sp > send_limit)
+	if (__builtin_expect(++run_count == 0x7FFF || sp > send_limit, 0))
 		run_close();
 }
 
@@ -1786,41 +1793,21 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 	return TRUE;
 }
 
-/* Direct GS offset-per-tile (Mode 2 / Mode 4) batcher: merges consecutive
- * scanlines with identical OPT/scroll rows and emits full 8-line-tall tiles
- * per column instead of 8x1 strips (Star Fox: ~19,900 -> ~2,500 tiles/frame). */
-bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
+/* Cold 4bpp tile converter for S9xGSDrawBackgroundOffset so GCC keeps the
+ * hot tile loop free of call-clobber spills. */
+static __attribute__((noinline, cold)) uint8 bg_offset_convert4(uint8 *buf, uint8 *buffered, uint32 n, uint32 tile_id)
 {
-	if (!band_active || PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
-		return FALSE;
+	uint8 bf = S9xConvertTile4(&buf[n << 6], n << 5, tile_id);
+	buffered[n] = bf;
+	return bf;
+}
 
-	BG.TileAddress = PPU.BG[bg].NameBase << 1;
+/* General (16x16 / 2bpp / 8bpp / non-standard palette) Mode 2/4 OPT fallback. */
+static __attribute__((noinline)) bool8 draw_bg_offset_general(int bg, uint8 Zh, uint8 Zl, int VOffOff,
+							      uint16 *BPS0, uint16 *BPS1, uint16 *BPS2, uint16 *BPS3,
+							      uint16 *SC0, uint16 *SC1, uint16 *SC2, uint16 *SC3)
+{
 	const unsigned clip_count = GFX.Clip[bg].Count;
-	if (clip_count == 0)
-		return TRUE;
-
-	uint16 *BPS0 = (uint16 *)&Memory.VRAM[PPU.BG[2].SCBase << 1];
-	uint16 *BPS1 = (PPU.BG[2].SCSize & 1) ? BPS0 + 1024 : BPS0;
-	if (BPS1 >= (uint16 *)(Memory.VRAM + 0x10000))
-		BPS1 -= 0x8000;
-	uint16 *BPS2 = (PPU.BG[2].SCSize & 2) ? BPS1 + 1024 : BPS0;
-	if (BPS2 >= (uint16 *)(Memory.VRAM + 0x10000))
-		BPS2 -= 0x8000;
-	uint16 *BPS3 = (PPU.BG[2].SCSize & 1) ? BPS2 + 1024 : BPS2;
-	if (BPS3 >= (uint16 *)(Memory.VRAM + 0x10000))
-		BPS3 -= 0x8000;
-
-	uint16 *SC0 = (uint16 *)&Memory.VRAM[PPU.BG[bg].SCBase << 1];
-	uint16 *SC1 = (PPU.BG[bg].SCSize & 1) ? SC0 + 1024 : SC0;
-	if (SC1 >= (uint16 *)(Memory.VRAM + 0x10000))
-		SC1 -= 0x8000;
-	uint16 *SC2 = (PPU.BG[bg].SCSize & 2) ? SC1 + 1024 : SC0;
-	if (SC2 >= (uint16 *)(Memory.VRAM + 0x10000))
-		SC2 -= 0x8000;
-	uint16 *SC3 = (PPU.BG[bg].SCSize & 1) ? SC2 + 1024 : SC2;
-	if (SC3 >= (uint16 *)(Memory.VRAM + 0x10000))
-		SC3 -= 0x8000;
-
 	const bool tile_h8 = (BG.TileSizeH == 8);
 	const bool tile_v16 = (BG.TileSizeV == 16);
 	const uint32 OffsetMask = tile_h8 ? 0x1ffu : 0x3ffu;
@@ -1846,8 +1833,6 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 	const int clut1 = vram->clut[1] >> 6;
 	const int clut20 = vram->clut[2] >> 6;
 	const int clut21 = vram->clut[3] >> 6;
-
-	set_ztest(ZTST_GREATER);
 
 	#define GS_TILE_PLUS(t, x) (((t) & 0xfc00u) | (((t) + (x)) & 0x3ffu))
 
@@ -2043,6 +2028,291 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 	}
 
 	#undef GS_TILE_PLUS
+	return TRUE;
+}
+
+/* Direct GS offset-per-tile (Mode 2 / Mode 4) batcher: merges consecutive
+ * scanlines with identical OPT/scroll rows and emits full 8-line-tall tiles
+ * per column instead of 8x1 strips (Star Fox: ~19,900 -> ~2,500 tiles/frame).
+ * Specializes 4bpp 8x8 (all Mode 2 BGs, e.g. Star Fox BG0/BG1) into a tight,
+ * spill-free loop with row-major VRAM scans whenever V-OPT is inactive. */
+bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
+{
+	if (!band_active || PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
+		return FALSE;
+
+	BG.TileAddress = PPU.BG[bg].NameBase << 1;
+	const unsigned clip_count = GFX.Clip[bg].Count;
+	if (clip_count == 0)
+		return TRUE;
+
+	uint16 *BPS0 = (uint16 *)&Memory.VRAM[PPU.BG[2].SCBase << 1];
+	uint16 *BPS1 = (PPU.BG[2].SCSize & 1) ? BPS0 + 1024 : BPS0;
+	if (BPS1 >= (uint16 *)(Memory.VRAM + 0x10000))
+		BPS1 -= 0x8000;
+	uint16 *BPS2 = (PPU.BG[2].SCSize & 2) ? BPS1 + 1024 : BPS0;
+	if (BPS2 >= (uint16 *)(Memory.VRAM + 0x10000))
+		BPS2 -= 0x8000;
+	uint16 *BPS3 = (PPU.BG[2].SCSize & 1) ? BPS2 + 1024 : BPS2;
+	if (BPS3 >= (uint16 *)(Memory.VRAM + 0x10000))
+		BPS3 -= 0x8000;
+
+	uint16 *SC0 = (uint16 *)&Memory.VRAM[PPU.BG[bg].SCBase << 1];
+	uint16 *SC1 = (PPU.BG[bg].SCSize & 1) ? SC0 + 1024 : SC0;
+	if (SC1 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC1 -= 0x8000;
+	uint16 *SC2 = (PPU.BG[bg].SCSize & 2) ? SC1 + 1024 : SC0;
+	if (SC2 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC2 -= 0x8000;
+	uint16 *SC3 = (PPU.BG[bg].SCSize & 1) ? SC2 + 1024 : SC2;
+	if (SC3 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC3 -= 0x8000;
+
+	set_ztest(ZTST_GREATER);
+
+	if (__builtin_expect(BG.TileSizeH != 8 || BG.TileSizeV != 8 || BG.TileShift != 5 ||
+			     BG.PaletteShift != 6 || BG.PaletteMask != 0x70 || BG.StartPalette != 0, 0))
+		return draw_bg_offset_general(bg, Zh, Zl, VOffOff, BPS0, BPS1, BPS2, BPS3, SC0, SC1, SC2, SC3);
+
+	const bool off_h8 = (BG.OffsetSizeH == 8);
+	const uint32 Offset2Mask = (BG.OffsetSizeH == 16) ? 0x3ffu : 0x1ffu;
+	const int Offset2Shift = (BG.OffsetSizeV == 16) ? 4 : 3;
+	const uint32 OffsetEnableMask = 0x2000u << bg;
+
+	const uint32 tile_base_idx = BG.TileAddress >> 5;
+	const Atlas &a = atlas[1]; /* 4bpp: cols == 63 */
+	const u64 base_tex0 = a.tex0;
+	uint8 * __restrict__ const buf = BG.Buffer;
+	uint8 * __restrict__ const buffered = BG.Buffered;
+	uint8 * __restrict__ const valid = a.valid;
+	const int xs = band_xscale;
+	const int clut0 = vram->clut[0] >> 6;
+
+	struct OptCol
+	{
+		uint16 htile;
+		uint16 voff;
+		uint16 x0_gs;
+		uint16 x1_gs;
+		uint8 l;
+		uint8 w;
+	};
+	OptCol cols[36];
+
+	auto emit_tile4 = [&](uint32 Tile, int x0_gs, int x1_gs, int l, int w, int y, int line, int dy, u64 rgbaq)
+		__attribute__((always_inline)) {
+		uint32 n = (tile_base_idx + (Tile & 0x3ffu)) & 0x7ffu;
+		uint8 bf = buffered[n];
+		if (__builtin_expect(!bf, 0))
+			bf = bg_offset_convert4(buf, buffered, n, Tile & 0x3ffu);
+		if (bf == BLANK_TILE)
+			return;
+		if (__builtin_expect(!valid[n], 0))
+			tile_upload(a, n, &buf[n << 6]);
+
+		unsigned q = (n + (n >> 6) + 1u) >> 6;
+		unsigned r = n - (q << 6) + q;
+		int tx = (int)(8u + (r << 3));
+		int ty = (int)(8u + (q << 3));
+		int u0, u1, v0, v1;
+		if (Tile & H_FLIP)
+		{
+			u0 = ((tx + 7 - l) << 4) + 8;
+			u1 = u0 - (w << 4);
+		}
+		else
+		{
+			u0 = ((tx + l) << 4) + 8;
+			u1 = u0 + (w << 4);
+		}
+		if (Tile & V_FLIP)
+		{
+			v0 = ((ty + 7 - line) << 4) + 8;
+			v1 = v0 - (dy << 4);
+		}
+		else
+		{
+			v0 = ((ty + line) << 4) + 8;
+			v1 = v0 + (dy << 4);
+		}
+
+		int cbp = clut0 + ((int)(Tile >> 10) & 7);
+		u64 tex0 = base_tex0 | ((u64)cbp << 37);
+		unsigned z = (Tile & 0x2000u) ? Zh : Zl;
+		ps2_gs_stats.tiles++;
+		tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x0_gs, y, z), GS_SET_UV(u1, v1), xyz(x1_gs, y + dy, z));
+	};
+
+	for (unsigned clip = 0; clip < clip_count; clip++)
+	{
+		GFX.ClipColors = !(GFX.Clip[bg].DrawMode[clip] & 1);
+		bool math = BG.EnableMath && (GFX.Clip[bg].DrawMode[clip] & 2);
+		unsigned rgb = GFX.ClipColors ? 0 : 0x808080;
+		unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+		const u64 rgbaq = (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+
+		const uint32 clip_left = GFX.Clip[bg].Left[clip];
+		const uint32 clip_right = GFX.Clip[bg].Right[clip];
+		if (clip_left >= clip_right)
+			continue;
+
+		for (uint32 Y0 = GFX.StartY; Y0 <= GFX.EndY; )
+		{
+			uint32 VOff = LineData[Y0].BG[2].VOffset - 1u;
+			uint32 HOff = LineData[Y0].BG[2].HOffset;
+			uint32 HOffsetRow = VOff >> Offset2Shift;
+			uint32 VOffsetRow = (VOff + (uint32)VOffOff) >> Offset2Shift;
+			uint32 HScroll = LineData[Y0].BG[bg].HOffset;
+			uint32 VScroll = LineData[Y0].BG[bg].VOffset;
+
+			uint32 Y1 = Y0;
+			while (Y1 < GFX.EndY)
+			{
+				uint32 yn = Y1 + 1u;
+				uint32 vn = LineData[yn].BG[2].VOffset - 1u;
+				if ((vn >> Offset2Shift) != HOffsetRow ||
+				    ((vn + (uint32)VOffOff) >> Offset2Shift) != VOffsetRow ||
+				    LineData[yn].BG[2].HOffset != HOff ||
+				    LineData[yn].BG[bg].HOffset != HScroll ||
+				    LineData[yn].BG[bg].VOffset != VScroll)
+					break;
+				Y1 = yn;
+			}
+
+			uint16 *s1 = (HOffsetRow & 0x20) ? BPS2 : BPS0;
+			uint16 *s2 = (HOffsetRow & 0x20) ? BPS3 : BPS1;
+			s1 += (HOffsetRow & 0x1f) << 5;
+			s2 += (HOffsetRow & 0x1f) << 5;
+			uint16 *sv = ((VOffsetRow & 0x20) ? BPS2 : BPS0) + ((VOffsetRow & 0x1f) << 5);
+			int32 VOffsetOffset = (int32)(sv - s1);
+
+			uint32 Left = clip_left;
+			uint32 Width = clip_right - clip_left;
+			bool left_edge = (Left < (8u - (HScroll & 7u)));
+			int ncols = 0;
+			bool any_vopt = false;
+
+			while (Left < clip_right)
+			{
+				uint32 VOffset, HOffset;
+				if (left_edge)
+				{
+					VOffset = VScroll;
+					HOffset = HScroll;
+					left_edge = false;
+				}
+				else
+				{
+					uint32 HOffTile = ((HOff + Left - 1u) & Offset2Mask) >> 3;
+					uint16 *s;
+					if (off_h8)
+						s = (HOffTile > 31) ? (s2 + (HOffTile & 0x1f)) : (s1 + HOffTile);
+					else
+						s = (HOffTile > 63) ? (s2 + ((HOffTile >> 1) & 0x1f)) : (s1 + (HOffTile >> 1));
+
+					uint16 HCellOffset = READ_WORD(s);
+					uint16 VCellOffset;
+					if (VOffOff)
+						VCellOffset = READ_WORD(s + VOffsetOffset);
+					else
+					{
+						if (HCellOffset & 0x8000)
+						{
+							VCellOffset = HCellOffset;
+							HCellOffset = 0;
+						}
+						else
+							VCellOffset = 0;
+					}
+
+					if (VCellOffset & OffsetEnableMask)
+					{
+						VOffset = (uint32)(VCellOffset + 1u);
+						if (VOffset != VScroll)
+							any_vopt = true;
+					}
+					else
+						VOffset = VScroll;
+					HOffset = (HCellOffset & OffsetEnableMask) ? ((HCellOffset & ~7u) | (HScroll & 7u)) : HScroll;
+				}
+
+				uint32 HPos = (HOffset + Left) & 0x1ffu;
+				uint32 l = HPos & 7u;
+				uint32 w = 8u - l;
+				if (w > Width)
+					w = Width;
+
+				OptCol &col = cols[ncols++];
+				col.htile = (uint16)(HPos >> 3);
+				col.voff = (uint16)VOffset;
+				col.x0_gs = (uint16)((int)Left * xs);
+				col.x1_gs = (uint16)(((int)Left + (int)w) * xs);
+				col.l = (uint8)l;
+				col.w = (uint8)w;
+
+				Left += w;
+				Width -= w;
+			}
+
+			if (!any_vopt)
+			{
+				/* All columns share VScroll (e.g. Star Fox BG0 viewport): scan row-major! */
+				for (uint32 y = Y0; y <= Y1; )
+				{
+					int line = (int)((y + VScroll) & 7u);
+					uint32 dy = 8u - (uint32)line;
+					if (y + dy - 1u > Y1)
+						dy = Y1 - y + 1u;
+
+					uint32 TilemapRow = (VScroll + y) >> 3;
+					uint32 row_off = (TilemapRow & 0x1fu) << 5;
+					const uint16 *b1 = ((TilemapRow & 0x20u) ? SC2 : SC0) + row_off;
+					const uint16 *b2 = ((TilemapRow & 0x20u) ? SC3 : SC1) + row_off;
+
+					for (int ci = 0; ci < ncols; ci++)
+					{
+						const OptCol &col = cols[ci];
+						uint32 ht = col.htile;
+						uint32 Tile = (ht > 31u) ? b2[ht & 0x1fu] : b1[ht];
+						emit_tile4(Tile, col.x0_gs, col.x1_gs, col.l, col.w, (int)y, line, (int)dy, rgbaq);
+					}
+					y += dy;
+				}
+			}
+			else
+			{
+				/* Per-column V-OPT (e.g. Star Fox BG1 rolling horizon) */
+				for (int ci = 0; ci < ncols; ci++)
+				{
+					const OptCol &col = cols[ci];
+					uint32 ht = col.htile;
+					const uint16 *sc_lo = (ht > 31u) ? (SC1 + (ht & 0x1fu)) : (SC0 + ht);
+					const uint16 *sc_hi = (ht > 31u) ? (SC3 + (ht & 0x1fu)) : (SC2 + ht);
+					uint32 VOffset = col.voff;
+					int x0_gs = col.x0_gs;
+					int x1_gs = col.x1_gs;
+					int l = col.l;
+					int w = col.w;
+
+					for (uint32 y = Y0; y <= Y1; )
+					{
+						int line = (int)((y + VOffset) & 7u);
+						uint32 dy = 8u - (uint32)line;
+						if (y + dy - 1u > Y1)
+							dy = Y1 - y + 1u;
+
+						uint32 TilemapRow = (VOffset + y) >> 3;
+						const uint16 *base = (TilemapRow & 0x20u) ? sc_hi : sc_lo;
+						uint32 Tile = base[(TilemapRow & 0x1fu) << 5];
+						emit_tile4(Tile, x0_gs, x1_gs, l, w, (int)y, line, (int)dy, rgbaq);
+						y += dy;
+					}
+				}
+			}
+			Y0 = Y1 + 1u;
+		}
+	}
+
 	return TRUE;
 }
 #endif

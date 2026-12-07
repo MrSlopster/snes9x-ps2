@@ -183,7 +183,7 @@ static __attribute__((noinline, cold)) int classify_body(uint16 target, uint16 b
 			if (!peek(pb | (uint16)(pos + 1), &b1))
 				return LOOP_IMPURE;
 			uint32 a0 = (Registers.D.W + b1) & 0xffff;
-			if (!direct(a0) || (!op_is_8bit(op) && !direct((a0 + 1) & 0xffff)))
+			if (!pure_byte(a0) || (!op_is_8bit(op) && !pure_byte((a0 + 1) & 0xffff)))
 				return LOOP_IMPURE;
 			break;
 		}
@@ -808,5 +808,5 @@ void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 		last_len = len;
 		memcpy(last_code, code, len);
 	}
-	S9xIdleLoopLive = 1;
+	S9xIdleLoopLive = (kind != LOOP_IMPURE) ? 1 : 0;
 }

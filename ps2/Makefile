@@ -49,8 +49,8 @@ IRX_OBJS = $(IRX_MODULES:%=irx_%.o) irx_snesspu.o
 EE_OBJS = \
 	$(IRX_OBJS) ps2_iop.o \
 	ps2_main.o ps2_menu.o ps2_config.o ps2_rom.o ps2_prof.o ps2_net.o \
-	ps2_jit.o ps2_jit_asm.o cpuexec.o ps2_idle.o ps2_gsu_jit_asm.o ps2_sa1_jit_asm.o \
-	ps2_smp_jit.o ps2_smp_jit_asm.o ps2_gsu_jit.o ps2_sa1_jit.o ps2_watchdog.o ps2_spad.o ps2_gs.o ps2_spu.o ps2_spu_core.o ps2_brr_adpcm.o ps2_video.o ps2_controls.o ps2_input_map.o ps2_dirs.o s9x_sound_driver_audsrv.o \
+	ps2_jit.o ps2_jit_asm.o cpuexec.o ps2_idle.o ps2_sa1_jit_asm.o ps2_gsu_jit_asm.o \
+	ps2_smp_jit.o ps2_smp_jit_asm.o ps2_watchdog.o ps2_spad.o ps2_gs.o ps2_spu.o ps2_spu_core.o ps2_brr_adpcm.o ps2_video.o ps2_controls.o ps2_input_map.o ps2_dirs.o s9x_sound_driver_audsrv.o \
 	apu.o bapu-dsp-sdsp.o bapu-smp-smp.o bapu-smp-smp_state.o \
 	bsx.o c4.o c4emu.o cheats.o cheats2.o clip.o conffile.o \
 	controls.o cpu.o cpuops.o crosshairs.o dma.o \
@@ -58,6 +58,7 @@ EE_OBJS = \
 	gfx.o globals.o memmap.o msu1.o movie.o obc1.o ppu.o \
 	stream.o sa1.o sa1cpu.o screenshot.o sdd1.o sdd1emu.o \
 	seta.o seta010.o seta011.o seta018.o snapshot.o snes9x.o \
+	ps2_gsu_jit.o ps2_sa1_jit.o \
 	spc7110.o srtc.o tile.o tileimpl-n1x1.o tileimpl-n2x1.o \
 	tileimpl-h2x1.o 2xsai.o blit.o epx.o hq2x.o snes_ntsc.o \
 	statemanager.o sha256.o bml.o fscompat.o \
