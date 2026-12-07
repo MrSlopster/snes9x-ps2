@@ -32,20 +32,77 @@ Ps2GsStats ps2_gs_stats;
 static bool enabled = false;
 static const Ps2GsVram *vram = NULL;
 
-/* ---- command stream ------------------------------------------------- */
+/* ---- command stream (VIF1 + VU1 Path 1 + GIF Path 2) ---------------- */
 
-/* GIF packets are built in order into one of two buffers and sent when a
- * buffer fills or the frame ends; the other buffer is filled while the
- * GS works through the first. On R5900 the CPU writes through the UCAB
- * (uncached accelerated, 0x30000000) segment: 64-byte write-combining
- * bursts straight to RDRAM, zero D-cache pollution and no FlushCache(0). */
+extern "C" {
+extern unsigned char ps2_vu1_tiles_bin[];
+extern unsigned int size_ps2_vu1_tiles_bin;
+}
+
+#define VIF_CMD_NOP                     0x00000000u
+#define VIF_CMD_STCYCL(cl, wl)          (0x01000000u | ((u32)(cl) & 0xFFu) | (((u32)(wl) & 0xFFu) << 8))
+#define VIF_CMD_OFFSET(off)             (0x02000000u | ((u32)(off) & 0x3FFu))
+#define VIF_CMD_BASE(base)              (0x03000000u | ((u32)(base) & 0x3FFu))
+#define VIF_CMD_ITOP(n)                 (0x04000000u | ((u32)(n) & 0x3FFu))
+#define VIF_CMD_STMOD(m)                (0x05000000u | ((u32)(m) & 3u))
+#define VIF_CMD_FLUSH                   0x11000000u
+#define VIF_CMD_MSCAL(addr)             (0x14000000u | ((u32)(addr) & 0xFFFFu))
+#define VIF_CMD_MPG(addr, num)          (0x4A000000u | (((u32)(num) & 0xFFu) << 16) | ((u32)(addr) & 0xFFFFu))
+#define VIF_CMD_DIRECT(qw)              (0x50000000u | ((u32)(qw) & 0xFFFFu))
+#define VIF_CMD_UNPACK_V4_32(addr, num) (0x6C000000u | (((u32)(num) & 0xFFu) << 16) | ((u32)(addr) & 0x3FFu))
+#define VIF_CMD_UNPACK_V4_32_DBL(num)   (0x6C008000u | (((u32)(num) & 0xFFu) << 16))
+#define VIF_CMD_UNPACK_V4_16_DBL(num)   (0x6D008000u | (((u32)(num) & 0xFFu) << 16))
+
+/* VU1 entry points (in 64-bit instruction units, from ps2_vu1_tiles.vsm):
+ *   0:  Tile/Sprite/OPT expander (N <= 80: 160 in + 1 tag + 320 out = 481 <= 508 QWs)
+ *   40: Mode 7 1024x1024 map strips (N <= 48: 96 in + 1 tag + 384 out = 481 <= 508 QWs)
+ *   42: Mode 7 512x256 char-0 strips (N <= 48: 96 in + 1 tag + 384 out = 481 <= 508 QWs) */
+#define VU1_PC_TILES  0u
+#define VU1_PC_M7_MAP 40u
+#define VU1_PC_M7_CH0 42u
+#define VU1_BATCH_MAX 80u
+#define VU1_M7_MAX    48u
+
+#ifdef _MIPS_ARCH_R5900
+/* Write a 128-bit quadword (lo64 at dst[0], hi64 at dst[1]) via sq so UCAB
+ * bursts stay whole 128-bit beats. */
+static alwaysinline void sq_pair(u64 *dst, u64 lo, u64 hi)
+{
+	__asm__ __volatile__(
+		"pcpyld $8, %2, %1\n\t"
+		"sq     $8, 0(%0)\n\t"
+		:
+		: "r"(dst), "r"(lo), "r"(hi)
+		: "$8", "memory");
+}
+#else
+static alwaysinline void sq_pair(u64 *dst, u64 lo, u64 hi)
+{
+	dst[0] = lo;
+	dst[1] = hi;
+}
+#endif
+
+/* Unified VIF1 command stream built into one of two UCAB buffers and sent
+ * via DMA_CHANNEL_VIF1: raw GS register writes / image uploads / Mode 7
+ * wrap in VIF1 DIRECT (GIF Path 2), while tile/sprite/OPT runs stream
+ * compact 16-byte descriptors via VIF1 UNPACK V4_16 + MSCAL(0) to VU1,
+ * which expands UV/XYZ2 vertices and XGKICKs to GS Path 1 in parallel. */
 #define STREAM_QW 16384 /* 256 KB each */
 static u64 *stream_phys[2];
 static u64 *stream[2];
 static int cur = 0;
-static u64 *sp, *send_limit; /* write position, flush threshold */
-static u64 *run_tag = NULL;  /* open REGLIST run (tiles or Mode 7), or NULL */
+static u64 *sp, *send_limit;   /* write position, flush threshold */
+static u64 *run_tag = NULL;    /* open REGLIST run inside DIRECT, or NULL */
 static unsigned run_count, run_nreg;
+static u64 *direct_tag = NULL; /* open VIF1 DIRECT header QW, or NULL */
+static bool direct_had_flush = false;
+static u64 *vu1_tag = NULL;    /* open VIF1 UNPACK batch header QW, or NULL */
+static unsigned vu1_count = 0;
+static unsigned vu1_prog = VU1_PC_TILES;
+static int pending_mscal = -1; /* deferred MSCAL PC merged into next header QW */
+static bool vu1_dirty = false; /* VU1 ran since last VIF_FLUSH */
+static bool vu1_ready = false;
 /* Cached GS drawing state across consecutive tile sprites so unchanged
  * TEX0 / RGBAQ / PRIM registers are omitted (no redundant CLUT reloads). */
 static u64 stream_tex0 = ~0ull, stream_rgbaq = ~0ull;
@@ -58,6 +115,63 @@ static bool stream_prim_flat = false;
 #define FLAT_QW 2
 #define M7_REGS 8 /* ST, XYZ3, ST, XYZ3, ST, XYZ2, ST, XYZ2 */
 #define M7_QW 4
+
+static void vu1_init(void)
+{
+	if (vu1_ready)
+		return;
+	dma_channel_initialize(DMA_CHANNEL_VIF1, NULL, 0);
+	dma_channel_wait(DMA_CHANNEL_VIF1, 0);
+
+	static u32 init_pkt[384] __attribute__((aligned(64)));
+	u32 *w = init_pkt;
+	*w++ = VIF_CMD_STCYCL(1, 1);
+	*w++ = VIF_CMD_STMOD(0);
+	*w++ = VIF_CMD_BASE(0);
+	*w++ = VIF_CMD_OFFSET(508);
+
+	/* Upload VU1 tile + Mode 7 expander microprogram to VU1 MicroMem 0. */
+	unsigned prog_dwords = size_ps2_vu1_tiles_bin / 8u;
+	*w++ = VIF_CMD_MPG(0, prog_dwords);
+	memcpy(w, ps2_vu1_tiles_bin, prog_dwords * 8u);
+	w += prog_dwords * 2u;
+
+	/* Upload static constants to VU1 Data Memory QW 1019..1023:
+	 *   QW 1019: Mode 7 1024x1024 map ST scale [2^-19 x 4]
+	 *   QW 1020: Mode 7 512x256 char-0 ST scale [2^-18, 2^-17, 2^-18, 2^-17]
+	 *   QW 1021: Mode 7 PACKED 8-reg GIFtag (ST, XYZ2 x 4 with ADC=1/0), EOP=1
+	 *   QW 1022: [0.5f, 0.5f, 2048.0f, 2048.0f]
+	 *   QW 1023: Tile PACKED 4-reg SPRITE GIFtag (UV, XYZ2, UV, XYZ2), EOP=1 */
+	*w++ = VIF_CMD_UNPACK_V4_32(1019, 5);
+	*w++ = 0x36000000u; /* 2^-19 */
+	*w++ = 0x36000000u;
+	*w++ = 0x36000000u;
+	*w++ = 0x36000000u;
+	*w++ = 0x36800000u; /* 2^-18 */
+	*w++ = 0x37000000u; /* 2^-17 */
+	*w++ = 0x36800000u; /* 2^-18 */
+	*w++ = 0x37000000u; /* 2^-17 */
+	*w++ = 0x00008000u; /* Mode 7 GIFtag: EOP=1, NLOOP patched by VU1 */
+	*w++ = 0x80000000u; /* NREG=8, FLG=PACKED */
+	*w++ = 0x52525252u; /* REGS = ST, XYZ2, ST, XYZ2, ST, XYZ2, ST, XYZ2 */
+	*w++ = 0x00000000u;
+	*w++ = 0x3f000000u; /* 0.5f */
+	*w++ = 0x3f000000u; /* 0.5f */
+	*w++ = 0x45000000u; /* 2048.0f */
+	*w++ = 0x45000000u; /* 2048.0f */
+	*w++ = 0x00008000u; /* Tile GIFtag: EOP=1, NLOOP patched by VU1 */
+	*w++ = 0x40000000u; /* NREG=4, FLG=PACKED */
+	*w++ = 0x00005353u; /* REGS = UV, XYZ2, UV, XYZ2 */
+	*w++ = 0x00000000u;
+
+	while (((unsigned)(w - init_pkt)) & 3u)
+		*w++ = VIF_CMD_NOP;
+
+	FlushCache(0);
+	dma_channel_send_normal(DMA_CHANNEL_VIF1, init_pkt, (int)((w - init_pkt) / 4), 0, 0);
+	dma_channel_wait(DMA_CHANNEL_VIF1, 0);
+	vu1_ready = true;
+}
 
 static inline void stream_invalidate_state(void)
 {
@@ -72,9 +186,13 @@ static void stream_begin(void)
 	sp = stream[cur];
 	send_limit = sp + (STREAM_QW - 512) * 2;
 	run_tag = NULL;
+	direct_tag = NULL;
+	direct_had_flush = false;
+	vu1_tag = NULL;
+	vu1_count = 0;
 }
 
-static inline void run_close(void)
+static inline void reglist_close(void)
 {
 	if (run_tag)
 	{
@@ -83,16 +201,67 @@ static inline void run_close(void)
 	}
 }
 
+static inline void vu1_close(void)
+{
+	if (vu1_tag)
+	{
+		u32 unpack = (vu1_prog == VU1_PC_TILES)
+				     ? VIF_CMD_UNPACK_V4_16_DBL(vu1_count * 2u)
+				     : VIF_CMD_UNPACK_V4_32_DBL(vu1_count * 2u);
+		vu1_tag[1] = (u64)VIF_CMD_ITOP(vu1_count) | ((u64)unpack << 32);
+		pending_mscal = (int)vu1_prog;
+		vu1_tag = NULL;
+		vu1_count = 0;
+		vu1_dirty = true;
+	}
+}
+
+static inline void direct_close(void)
+{
+	reglist_close();
+	if (direct_tag)
+	{
+		unsigned dqw = (unsigned)(sp - (direct_tag + 2)) / 2;
+		if (dqw == 0)
+		{
+			if (direct_tag[0] == 0ull)
+				sp = direct_tag;
+			else
+				direct_tag[1] = 0ull; /* keep merged MSCAL */
+		}
+		else
+		{
+			direct_tag[1] = (u64)(direct_had_flush ? VIF_CMD_FLUSH : VIF_CMD_NOP) |
+					((u64)VIF_CMD_DIRECT(dqw) << 32);
+		}
+		direct_tag = NULL;
+		direct_had_flush = false;
+	}
+}
+
+static inline void run_close(void)
+{
+	reglist_close();
+	vu1_close();
+}
+
 static void stream_send(void)
 {
-	run_close();
+	vu1_close();
+	direct_close();
+	if (pending_mscal >= 0)
+	{
+		sq_pair(sp, (u64)VIF_CMD_MSCAL((unsigned)pending_mscal), 0ull);
+		sp += 2;
+		pending_mscal = -1;
+	}
 	unsigned qw = (unsigned)(sp - stream[cur]) / 2;
 	if (qw)
 	{
 		ps2_gs_stats.bytes += qw * 16;
 		ps2_gs_stats.sends++;
 		PS2_STAGE("gs: waiting for the previous buffer's DMA");
-		dma_wait_fast();
+		dma_channel_wait(DMA_CHANNEL_VIF1, 0);
 #ifdef _MIPS_ARCH_R5900
 		/* Drain the UCAB write-combining buffer before starting DMA. */
 		__asm__ __volatile__("sync.l" ::: "memory");
@@ -101,27 +270,86 @@ static void stream_send(void)
 		FlushCache(0);
 #endif
 		PS2_STAGE("gs: sending a buffer");
-		dma_channel_send_normal(DMA_CHANNEL_GIF, stream_phys[cur], qw, 0, 0);
+		dma_channel_send_normal(DMA_CHANNEL_VIF1, stream_phys[cur], qw, 0, 0);
 		PS2_STAGE("gs: buffer sent");
 		cur ^= 1;
 	}
 	stream_begin();
 }
 
-/* Room for qw more qwords. Requests come in two sizes: small ones, which
- * the slack behind send_limit absorbs even when it is not checked for
- * every tile, and big image transfers, which must fit outright. */
-static inline void need(unsigned qw)
+/* Ensure an open VIF1 DIRECT section with room for qw more GIF qwords. */
+static inline void direct_ensure(unsigned qw)
 {
-	if (sp + qw * 2 > send_limit && sp != stream[cur])
+	if (vu1_tag)
+		vu1_close();
+	if (direct_tag)
+	{
+		if (sp + qw * 2 <= send_limit || sp == stream[cur])
+			return;
 		stream_send();
+	}
+	else if (sp + (qw + 1) * 2 > send_limit && sp != stream[cur])
+		stream_send();
+	u32 w0 = (pending_mscal >= 0) ? VIF_CMD_MSCAL((unsigned)pending_mscal) : VIF_CMD_NOP;
+	pending_mscal = -1;
+	direct_tag = sp;
+	direct_had_flush = vu1_dirty;
+	vu1_dirty = false;
+	sq_pair(sp, (u64)w0, 0ull);
+	sp += 2;
+}
+
+static inline void vu1_open_batch(unsigned prog, unsigned reserve_qw)
+{
+	if (vu1_tag)
+		vu1_close();
+	if (direct_tag)
+		direct_close();
+	if (sp + (reserve_qw + 3) * 2 > send_limit && sp != stream[cur])
+		stream_send();
+	u32 w0 = (pending_mscal >= 0) ? VIF_CMD_MSCAL((unsigned)pending_mscal) : VIF_CMD_NOP;
+	pending_mscal = -1;
+	vu1_tag = sp;
+	vu1_count = 0;
+	vu1_prog = prog;
+	sq_pair(sp, (u64)w0, 0ull);
+	sp += 2;
+}
+
+static inline void vu1_open(void)
+{
+	vu1_open_batch(VU1_PC_TILES, VU1_BATCH_MAX);
+}
+
+static void stream_sync_idle(void)
+{
+	vu1_close();
+	if (vu1_dirty || pending_mscal >= 0)
+	{
+		direct_close();
+		if (sp + 2 > send_limit && sp != stream[cur])
+			stream_send();
+		u32 w0 = (pending_mscal >= 0) ? VIF_CMD_MSCAL((unsigned)pending_mscal) : VIF_CMD_NOP;
+		pending_mscal = -1;
+		sq_pair(sp, (u64)w0, (u64)VIF_CMD_FLUSH << 32);
+		sp += 2;
+		vu1_dirty = false;
+	}
+	stream_send();
+	dma_channel_wait(DMA_CHANNEL_VIF1, 0);
+#ifdef _MIPS_ARCH_R5900
+	/* Wait for VIF1 FIFO (FQC), status (VPS), VU1 (VEW), and GIF (VGW) idle. */
+	while ((*(volatile u32 *)0x10003C00u) & 0x1F00000Fu)
+		;
+#endif
+	ps2_video_settle();
 }
 
 /* An A+D packet of n registers: returns where the pairs go. */
 static inline u64 *ad(unsigned n)
 {
 	run_close();
-	need(n + 1);
+	direct_ensure(n + 1);
 	sp[0] = GIF_SET_TAG(n, 1, 0, 0, GIF_FLG_PACKED, 1);
 	sp[1] = GIF_REG_AD;
 	u64 *p = sp + 2;
@@ -137,7 +365,7 @@ static u64 *image(int dbp, int dbw, int psm, int x, int y, int w, int h, unsigne
 {
 	unsigned qw = (bytes + 15) / 16;
 	run_close();
-	need(qw + 7);
+	direct_ensure(qw + 7);
 	u64 *p = ad(4);
 	AD(p, GS_SET_BITBLTBUF(0, 0, 0, dbp, dbw, psm), GS_REG_BITBLTBUF);
 	AD(p, GS_SET_TRXPOS(0, 0, x, y, 0), GS_REG_TRXPOS);
@@ -682,9 +910,8 @@ static bool frame_open = false;
  * tiles fit in one 64-byte R5900 D-cache line. */
 struct alignas(16) TileRec
 {
-	u32 uv0, uv1;
-	int16 x0, x1;
-	uint8 y0, dy;
+	int16 u0, v0, x0, y0;
+	int16 du, dv, dx;
 	uint8 z;
 	uint8 flags; /* bits 0..3: 4bpp palette 0..15, bit 4: clip_black, bit 5: alpha_80 */
 };
@@ -692,26 +919,6 @@ static_assert(sizeof(TileRec) == 16, "TileRec must be 16 bytes");
 #define OBJ_MAX 8192
 static TileRec *obj_recs;
 static unsigned obj_count;
-
-#ifdef _MIPS_ARCH_R5900
-/* Write a 128-bit quadword (lo64 at sp[0], hi64 at sp[1]) via sq so UCAB
- * bursts stay whole 128-bit beats. */
-static alwaysinline void sq_pair(u64 *dst, u64 lo, u64 hi)
-{
-	__asm__ __volatile__(
-		"pcpyld $8, %2, %1\n\t"
-		"sq     $8, 0(%0)\n\t"
-		:
-		: "r"(dst), "r"(lo), "r"(hi)
-		: "$8", "memory");
-}
-#else
-static alwaysinline void sq_pair(u64 *dst, u64 lo, u64 hi)
-{
-	dst[0] = lo;
-	dst[1] = hi;
-}
-#endif
 
 /* Software bands of a frame that also has GS bands: uploaded at the end. */
 static struct
@@ -1001,7 +1208,7 @@ static inline void mosaic_rect_emit(int x0, int y0, int x1, int y1, unsigned z, 
 	}
 	if (!run_tag)
 	{
-		need(1 + FLAT_QW * 32);
+		direct_ensure(1 + FLAT_QW * 32);
 		run_tag = sp;
 		run_nreg = FLAT_REGS;
 		sp[1] = (u64)GIF_REG_RGBAQ | ((u64)GIF_REG_XYZ2 << 4) | ((u64)GIF_REG_RGBAQ << 8) |
@@ -1087,7 +1294,7 @@ static __attribute__((noinline)) void tile_emit_setup(u64 tex0, u64 rgbaq)
 {
 	if (stream_prim_flat)
 	{
-		run_close();
+		reglist_close();
 		stream_prim_flat = false;
 	}
 	if (tex0 != stream_tex0 || rgbaq != stream_rgbaq || !stream_prim_sprite)
@@ -1096,8 +1303,8 @@ static __attribute__((noinline)) void tile_emit_setup(u64 tex0, u64 rgbaq)
 		u64 *p = ad(n);
 		if (!stream_prim_sprite)
 		{
-			/* The tag's PRIM field only counts in PACKED mode: set the
-			 * register (a textured sprite, texel coordinates) by hand. */
+			/* VU1 emits PACKED 4-reg sprites (UV, XYZ2, UV, XYZ2) with PRIM
+			 * already set once per run via A+D. */
 			AD(p, GS_SET_PRIM(6, 0, 1, 0, 0, 0, 1, 0, 0), GS_REG_PRIM);
 			stream_prim_sprite = true;
 		}
@@ -1112,27 +1319,22 @@ static __attribute__((noinline)) void tile_emit_setup(u64 tex0, u64 rgbaq)
 			stream_rgbaq = rgbaq;
 		}
 	}
-	if (!run_tag)
-	{
-		need(1 + TILE_QW * 32);
-		run_tag = sp;
-		run_nreg = TILE_REGS;
-		sp[1] = (u64)GIF_REG_UV | ((u64)GIF_REG_XYZ2 << 4) | ((u64)GIF_REG_UV << 8) | ((u64)GIF_REG_XYZ2 << 12);
-		sp += 2;
-		run_count = 0;
-	}
+	if (!vu1_tag || vu1_prog != VU1_PC_TILES)
+		vu1_open();
 }
 
-static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u64 xyz1)
+static inline void tile_emit_vu1(u64 tex0, u64 rgbaq, int u0_p, int v0_p, int x0, int y0,
+                                 int du, int dv, int dx, unsigned z)
 {
 	if (__builtin_expect(stream_prim_flat || tex0 != stream_tex0 || rgbaq != stream_rgbaq ||
-			     !stream_prim_sprite || !run_tag, 0))
+			     !stream_prim_sprite || !vu1_tag || vu1_prog != VU1_PC_TILES, 0))
 		tile_emit_setup(tex0, rgbaq);
-	sq_pair(sp + 0, uv0, xyz0);
-	sq_pair(sp + 2, uv1, xyz1);
-	sp += TILE_REGS;
-	if (__builtin_expect(++run_count == 0x7FFF || sp > send_limit, 0))
-		run_close();
+	u64 lo = (u64)(u16)u0_p | ((u64)(u16)v0_p << 16) | ((u64)(u16)x0 << 32) | ((u64)(u16)y0 << 48);
+	u64 hi = (u64)(u16)du | ((u64)(u16)dv << 16) | ((u64)(u16)dx << 32) | ((u64)(u16)z << 48);
+	sq_pair(sp, lo, hi);
+	sp += 2;
+	if (__builtin_expect(++vu1_count == VU1_BATCH_MAX || sp > send_limit, 0))
+		vu1_close();
 }
 
 static __attribute__((noinline)) void flush_obj_recs(void)
@@ -1156,7 +1358,7 @@ static __attribute__((noinline)) void flush_obj_recs(void)
 			tex0 = base_tex0 | ((u64)cbp << 37);
 			rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
 		}
-		tile_emit(tex0, rgbaq, (u64)t.uv0, xyz(t.x0, t.y0, t.z), (u64)t.uv1, xyz(t.x1, t.y0 + t.dy, t.z));
+		tile_emit_vu1(tex0, rgbaq, t.u0, t.v0, t.x0, t.y0, t.du, t.dv, t.dx, t.z);
 	}
 	run_close();
 }
@@ -1217,30 +1419,29 @@ bool8 S9xGSDrawOBJS(int D)
 		unsigned r = n - (q << 6) + q;
 		int tx = (int)(8 + (r << 3));
 		int ty = (int)(8 + (q << 3));
-		int u0, u1;
+		int u0_p, du;
 		if (Tile & H_FLIP)
 		{
-			u0 = (tx + 7 - sp_px) * 16 + 8;
-			u1 = u0 - w * 16;
+			u0_p = tx + 7 - sp_px;
+			du = -w;
 		}
 		else
 		{
-			u0 = (tx + sp_px) * 16 + 8;
-			u1 = u0 + w * 16;
+			u0_p = tx + sp_px;
+			du = w;
 		}
-		int v0 = (ty + line) * 16 + 8;
-		int v1 = v0 + 16;
 
 		ps2_gs_stats.tiles++;
 		if (obj_count < OBJ_MAX)
 		{
 			TileRec &t = obj_recs[obj_count++];
-			t.uv0 = (u32)GS_SET_UV(u0, v0);
-			t.uv1 = (u32)GS_SET_UV(u1, v1);
+			t.u0 = (int16)u0_p;
+			t.v0 = (int16)(ty + line);
 			t.x0 = (int16)(x0_snes * xs);
-			t.x1 = (int16)((x0_snes + w) * xs);
-			t.y0 = (uint8)y;
-			t.dy = 1;
+			t.y0 = (int16)y;
+			t.du = (int16)du;
+			t.dv = 1;
+			t.dx = (int16)(w * xs);
 			t.z = z;
 			t.flags = flags;
 		}
@@ -1424,31 +1625,29 @@ bool8 S9xGSDrawOBJS(int D)
 							const unsigned r = n - (q << 6) + q;
 							const int tx = (int)(8 + (r << 3));
 							const int ty = (int)(8 + (q << 3));
-							int u0, u1, v0, v1;
+							int u0_p, du, v0_p, dv;
 							if (hflip)
 							{
-								u0 = (tx + 7 - sp_px) * 16 + 8;
-								u1 = u0 - w * 16;
+								u0_p = tx + 7 - sp_px;
+								du = -w;
 							}
 							else
 							{
-								u0 = (tx + sp_px) * 16 + 8;
-								u1 = u0 + w * 16;
+								u0_p = tx + sp_px;
+								du = w;
 							}
 							if (vflip)
 							{
-								v0 = (ty + 7 - l_in_tile) * 16 + 8;
-								v1 = v0 - dy * 16;
+								v0_p = ty + 7 - l_in_tile;
+								dv = -dy;
 							}
 							else
 							{
-								v0 = (ty + l_in_tile) * 16 + 8;
-								v1 = v0 + dy * 16;
+								v0_p = ty + l_in_tile;
+								dv = dy;
 							}
 							ps2_gs_stats.tiles++;
-							tile_emit(tex0, rgbaq,
-							          (u64)GS_SET_UV(u0, v0), xyz(x0 * xs, y, z),
-							          (u64)GS_SET_UV(u1, v1), xyz(x1 * xs, y + dy, z));
+							tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0 * xs, y, du, dv, (x1 - x0) * xs, z);
 						}
 						y += dy;
 						line += dy;
@@ -1645,26 +1844,26 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 
 		int tx, ty;
 		tile_xy(a, n, tx, ty);
-		int u0, u1, v0, v1;
+		int u0_p, du, v0_p, dv;
 		if (Tile & H_FLIP)
 		{
-			u0 = (tx + 7 - sp_px) * 16 + 8;
-			u1 = u0 - w * 16;
+			u0_p = tx + 7 - sp_px;
+			du = -w;
 		}
 		else
 		{
-			u0 = (tx + sp_px) * 16 + 8;
-			u1 = u0 + w * 16;
+			u0_p = tx + sp_px;
+			du = w;
 		}
 		if (Tile & V_FLIP)
 		{
-			v0 = (ty + 7 - line) * 16 + 8;
-			v1 = v0 - dy * 16;
+			v0_p = ty + 7 - line;
+			dv = -dy;
 		}
 		else
 		{
-			v0 = (ty + line) * 16 + 8;
-			v1 = v0 + dy * 16;
+			v0_p = ty + line;
+			dv = dy;
 		}
 
 		int cbp;
@@ -1686,8 +1885,7 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 		u64 tex0 = base_tex0 | ((u64)cbp << 37);
 		unsigned z = (Tile & 0x2000) ? Zh : Zl;
 		ps2_gs_stats.tiles++;
-		tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x0_snes * xs, y, z), GS_SET_UV(u1, v1),
-			  xyz((x0_snes + w) * xs, y + dy, z));
+		tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0_snes * xs, y, du, dv, w * xs, z);
 	};
 
 	#define GS_TILE_PLUS(t, x) (((t) & 0xfc00u) | (((t) + (x)) & 0x3ffu))
@@ -1973,26 +2171,26 @@ static __attribute__((noinline)) bool8 draw_bg_offset_general(int bg, uint8 Zh, 
 
 						int tx, ty;
 						tile_xy(a, n, tx, ty);
-						int u0, u1, v0, v1;
+						int u0_p, du, v0_p, dv;
 						if (Tile & H_FLIP)
 						{
-							u0 = (tx + 7 - (int)l) * 16 + 8;
-							u1 = u0 - (int)w * 16;
+							u0_p = tx + 7 - (int)l;
+							du = -(int)w;
 						}
 						else
 						{
-							u0 = (tx + (int)l) * 16 + 8;
-							u1 = u0 + (int)w * 16;
+							u0_p = tx + (int)l;
+							du = (int)w;
 						}
 						if (Tile & V_FLIP)
 						{
-							v0 = (ty + 7 - line) * 16 + 8;
-							v1 = v0 - (int)dy * 16;
+							v0_p = ty + 7 - line;
+							dv = -(int)dy;
 						}
 						else
 						{
-							v0 = (ty + line) * 16 + 8;
-							v1 = v0 + (int)dy * 16;
+							v0_p = ty + line;
+							dv = (int)dy;
 						}
 
 						int cbp;
@@ -2014,8 +2212,7 @@ static __attribute__((noinline)) bool8 draw_bg_offset_general(int bg, uint8 Zh, 
 						u64 tex0 = base_tex0 | ((u64)cbp << 37);
 						unsigned z = (Tile & 0x2000) ? Zh : Zl;
 						ps2_gs_stats.tiles++;
-						tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz((int)Left * xs, (int)y, z), GS_SET_UV(u1, v1),
-							  xyz(((int)Left + (int)w) * xs, (int)(y + dy), z));
+						tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, (int)Left * xs, (int)y, du, dv, (int)w * xs, z);
 					}
 					y += dy;
 				}
@@ -2114,33 +2311,33 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 		unsigned r = n - (q << 6) + q;
 		int tx = (int)(8u + (r << 3));
 		int ty = (int)(8u + (q << 3));
-		int u0, u1, v0, v1;
+		int u0_p, du, v0_p, dv;
 		if (Tile & H_FLIP)
 		{
-			u0 = ((tx + 7 - l) << 4) + 8;
-			u1 = u0 - (w << 4);
+			u0_p = tx + 7 - l;
+			du = -w;
 		}
 		else
 		{
-			u0 = ((tx + l) << 4) + 8;
-			u1 = u0 + (w << 4);
+			u0_p = tx + l;
+			du = w;
 		}
 		if (Tile & V_FLIP)
 		{
-			v0 = ((ty + 7 - line) << 4) + 8;
-			v1 = v0 - (dy << 4);
+			v0_p = ty + 7 - line;
+			dv = -dy;
 		}
 		else
 		{
-			v0 = ((ty + line) << 4) + 8;
-			v1 = v0 + (dy << 4);
+			v0_p = ty + line;
+			dv = dy;
 		}
 
 		int cbp = clut0 + ((int)(Tile >> 10) & 7);
 		u64 tex0 = base_tex0 | ((u64)cbp << 37);
 		unsigned z = (Tile & 0x2000u) ? Zh : Zl;
 		ps2_gs_stats.tiles++;
-		tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x0_gs, y, z), GS_SET_UV(u1, v1), xyz(x1_gs, y + dy, z));
+		tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0_gs, y, du, dv, x1_gs - x0_gs, z);
 	};
 
 	for (unsigned clip = 0; clip < clip_count; clip++)
@@ -2374,31 +2571,30 @@ static void draw_tile_hires_bg(uint32 Tile, uint32 Offset, uint32 StartPixel, ui
 
 		int tx, ty;
 		tile_xy(a, n, tx, ty);
-		int u0, u1, v0, v1;
+		int u0_p, du, v0_p, dv;
 		if (Tile & H_FLIP)
 		{
-			u0 = (tx + (screen_sub ? 7 : 6) - sp_local * 2) * 16 + 8;
-			u1 = u0 - w_local * 32;
+			u0_p = tx + (screen_sub ? 7 : 6) - sp_local * 2;
+			du = -w_local * 2;
 		}
 		else
 		{
-			u0 = (tx + sp_local * 2 + (screen_sub ? 0 : 1)) * 16 + 8;
-			u1 = u0 + w_local * 32;
+			u0_p = tx + sp_local * 2 + (screen_sub ? 0 : 1);
+			du = w_local * 2;
 		}
 		if (Tile & V_FLIP)
 		{
-			v0 = (ty + 7 - line) * 16 + 8;
-			v1 = v0 - (int)LineCount * 16;
+			v0_p = ty + 7 - line;
+			dv = -(int)LineCount;
 		}
 		else
 		{
-			v0 = (ty + line) * 16 + 8;
-			v1 = v0 + (int)LineCount * 16;
+			v0_p = ty + line;
+			dv = (int)LineCount;
 		}
 
 		ps2_gs_stats.tiles++;
-		tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x_out, y, GFX.Z2), GS_SET_UV(u1, v1),
-			  xyz(x_out + w_local, y + (int)LineCount, GFX.Z2));
+		tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x_out, y, du, dv, w_local, GFX.Z2);
 	}
 }
 
@@ -2442,26 +2638,26 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 	 * the coordinates backwards. */
 	int tx, ty;
 	tile_xy(a, n, tx, ty);
-	int u0, u1, v0, v1;
+	int u0_p, du, v0_p, dv;
 	if (Tile & H_FLIP)
 	{
-		u0 = (tx + 7 - (int)StartPixel) * 16 + 8;
-		u1 = u0 - (int)Width * 16;
+		u0_p = tx + 7 - (int)StartPixel;
+		du = -(int)Width;
 	}
 	else
 	{
-		u0 = (tx + (int)StartPixel) * 16 + 8;
-		u1 = u0 + (int)Width * 16;
+		u0_p = tx + (int)StartPixel;
+		du = (int)Width;
 	}
 	if (Tile & V_FLIP)
 	{
-		v0 = (ty + 7 - line) * 16 + 8;
-		v1 = v0 - (int)LineCount * 16;
+		v0_p = ty + 7 - line;
+		dv = -(int)LineCount;
 	}
 	else
 	{
-		v0 = (ty + line) * 16 + 8;
-		v1 = v0 + (int)LineCount * 16;
+		v0_p = ty + line;
+		dv = (int)LineCount;
 	}
 
 	ps2_gs_stats.tiles++;
@@ -2472,12 +2668,13 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 			unsigned base = ((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette;
 			uint8 flags = (uint8)(((base >> 4) & 15) | (GFX.ClipColors ? 0x10 : 0) | ((screen_sub || math) ? 0x20 : 0));
 			TileRec &t = obj_recs[obj_count++];
-			t.uv0 = (u32)GS_SET_UV(u0, v0);
-			t.uv1 = (u32)GS_SET_UV(u1, v1);
+			t.u0 = (int16)u0_p;
+			t.v0 = (int16)v0_p;
 			t.x0 = (int16)x0;
-			t.x1 = (int16)x1;
-			t.y0 = (uint8)y;
-			t.dy = (uint8)LineCount;
+			t.y0 = (int16)y;
+			t.du = (int16)du;
+			t.dv = (int16)dv;
+			t.dx = (int16)(x1 - x0);
 			t.z = (uint8)GFX.Z2;
 			t.flags = flags;
 		}
@@ -2489,8 +2686,7 @@ static void draw_tile(uint32 Tile, uint32 Offset, uint32 StartPixel, uint32 Widt
 	unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
 	u64 rgbaq = (u64)c | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
 	set_ztest(ZTST_GREATER);
-	tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz(x0, y, GFX.Z2), GS_SET_UV(u1, v1),
-		  xyz(x1, y + (int)LineCount, GFX.Z2));
+	tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0, y, du, dv, x1 - x0, GFX.Z2);
 }
 
 /* Mosaic pixel block (DrawMosaicPixel16): parameter order is
@@ -2625,7 +2821,7 @@ static inline void m7_strip_st64(int x0, int x1, int y, unsigned z, u64 st0, u64
 	 * strip cleanly without re-emitting PRIM), XYZ2 for vertices 2 & 3. */
 	if (!run_tag)
 	{
-		need(1 + M7_QW * 16);
+		direct_ensure(1 + M7_QW * 16);
 		run_tag = sp;
 		run_nreg = M7_REGS;
 		sp[1] = (u64)GIF_REG_ST | ((u64)GIF_REG_XYZ3 << 4) | ((u64)GIF_REG_ST << 8) | ((u64)GIF_REG_XYZ3 << 12) |
@@ -2649,108 +2845,22 @@ static inline void m7_strip(int x0, int x1, int y, unsigned z, float s0, float t
 }
 
 #ifdef _MIPS_ARCH_R5900
-/* Load VU0 Macro (COP2) scale constants once per Mode 7 pass:
- *   $vf1.x    = 2^-19 (0.5f / (1024 * 256)) for 1024x1024 map STs
- *   $vf2.xyzw = [2^-18, 2^-17, 2^-18, 2^-17] for 512x256 char-0 repeat STs */
-static inline void m7_vu0_load_scales(void)
+/* Mode 7 scanline strip emitter via VU1 (32 B / 2 QWs per strip instead of
+ * 64 B / 4 QWs): VU1 computes ST scaling, (x+2048)<<4, (y+2048)<<4, (y+2049)<<4
+ * and XGKICKs an 8-reg PACKED triangle strip to GS Path 1 in parallel. */
+static inline void m7_strip_vu1(int x0, int x1, int y, unsigned z, int sx0, int ty0, int sx1, int ty1, unsigned prog)
 {
-	u32 s_map = 0x36000000u;
-	u64 s_ch0 = 0x3700000036800000ULL;
-	__asm__ __volatile__(
-		"qmtc2  %0, $vf1\n\t"
-		"pcpyld $8, %1, %1\n\t"
-		"qmtc2  $8, $vf2\n\t"
-		:
-		: "r"(s_map), "r"(s_ch0)
-		: "$8");
-}
-
-static inline void m7_open_run(void)
-{
-	if (!run_tag)
-	{
-		need(1 + M7_QW * 16);
-		run_tag = sp;
-		run_nreg = M7_REGS;
-		sp[1] = (u64)GIF_REG_ST | ((u64)GIF_REG_XYZ3 << 4) | ((u64)GIF_REG_ST << 8) | ((u64)GIF_REG_XYZ3 << 12) |
-			((u64)GIF_REG_ST << 16) | ((u64)GIF_REG_XYZ2 << 20) | ((u64)GIF_REG_ST << 24) |
-			((u64)GIF_REG_XYZ2 << 28);
-		sp += 2;
-		run_count = 0;
-	}
-}
-
-/* Kick VU0 COP2 int->float + scale first, compute all four 64-bit XYZ words
- * on the EE integer ALU during the 8-cycle COP2 pipeline latency, then read
- * back $vf4 without stalling and write four 128-bit quadwords to UCAB. */
-static inline void m7_strip_vu0(int x0, int x1, int y, unsigned z, int sx0, int ty0, int sx1, int ty1)
-{
-	m7_open_run();
-	u64 st0, st1;
-	u64 xyz00, xyz10, xyz01, xyz11;
-	__asm__ __volatile__(
-		"pextlw      $8,  %2,  %1\n\t"
-		"pextlw      $9,  %4,  %3\n\t"
-		"pcpyld      $8,  $9,  $8\n\t"
-		"qmtc2       $8,  $vf4\n\t"
-		"vitof0.xyzw $vf4, $vf4\n\t"
-		"vmulx.xyzw  $vf4, $vf4, $vf1\n\t"
-		: "+r"(x0)
-		: "r"(sx0), "r"(ty0), "r"(sx1), "r"(ty1)
-		: "$8", "$9");
-	xyz00 = xyz(x0, y, z);
-	xyz10 = xyz(x1, y, z);
-	xyz01 = xyz(x0, y + 1, z);
-	xyz11 = xyz(x1, y + 1, z);
-	__asm__ __volatile__(
-		"qmfc2.i     $8,  $vf4\n\t"
-		"daddu       %0,  $8,  $0\n\t"
-		"pcpyud      %1,  $8,  $8\n\t"
-		: "=&r"(st0), "=&r"(st1)
-		: "r"(xyz00), "r"(xyz10), "r"(xyz01), "r"(xyz11)
-		: "$8");
-	sq_pair(sp + 0, st0, xyz00);
-	sq_pair(sp + 2, st1, xyz10);
-	sq_pair(sp + 4, st0, xyz01);
-	sq_pair(sp + 6, st1, xyz11);
-	sp += M7_REGS;
-	if (++run_count == 0x7FFF || sp > send_limit)
-		run_close();
-}
-
-static inline void m7_strip_vu0_char0(int x0, int x1, int y, unsigned z, int sx0, int ty0, int sx1, int ty1)
-{
-	m7_open_run();
-	u64 st0, st1;
-	u64 xyz00, xyz10, xyz01, xyz11;
-	__asm__ __volatile__(
-		"pextlw      $8,  %2,  %1\n\t"
-		"pextlw      $9,  %4,  %3\n\t"
-		"pcpyld      $8,  $9,  $8\n\t"
-		"qmtc2       $8,  $vf4\n\t"
-		"vitof0.xyzw $vf4, $vf4\n\t"
-		"vmul.xyzw   $vf4, $vf4, $vf2\n\t"
-		: "+r"(x0)
-		: "r"(sx0), "r"(ty0), "r"(sx1), "r"(ty1)
-		: "$8", "$9");
-	xyz00 = xyz(x0, y, z);
-	xyz10 = xyz(x1, y, z);
-	xyz01 = xyz(x0, y + 1, z);
-	xyz11 = xyz(x1, y + 1, z);
-	__asm__ __volatile__(
-		"qmfc2.i     $8,  $vf4\n\t"
-		"daddu       %0,  $8,  $0\n\t"
-		"pcpyud      %1,  $8,  $8\n\t"
-		: "=&r"(st0), "=&r"(st1)
-		: "r"(xyz00), "r"(xyz10), "r"(xyz01), "r"(xyz11)
-		: "$8");
-	sq_pair(sp + 0, st0, xyz00);
-	sq_pair(sp + 2, st1, xyz10);
-	sq_pair(sp + 4, st0, xyz01);
-	sq_pair(sp + 6, st1, xyz11);
-	sp += M7_REGS;
-	if (++run_count == 0x7FFF || sp > send_limit)
-		run_close();
+	if (__builtin_expect(!vu1_tag || vu1_prog != prog, 0))
+		vu1_open_batch(prog, VU1_M7_MAX * 2u);
+	u64 lo0 = (u64)(u32)x0 | ((u64)(u32)x1 << 32);
+	u64 hi0 = (u64)(u32)y | ((u64)(u32)z << 32);
+	u64 lo1 = (u64)(u32)sx0 | ((u64)(u32)ty0 << 32);
+	u64 hi1 = (u64)(u32)sx1 | ((u64)(u32)ty1 << 32);
+	sq_pair(sp + 0, lo0, hi0);
+	sq_pair(sp + 2, lo1, hi1);
+	sp += 4;
+	if (__builtin_expect(++vu1_count == VU1_M7_MAX || sp > send_limit, 0))
+		vu1_close();
 }
 #endif
 
@@ -2773,10 +2883,6 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 	const int n = (int)(Right - Left);
 	const int xs = band_xscale;
 	int n_out = 0;
-
-#ifdef _MIPS_ARCH_R5900
-	m7_vu0_load_scales();
-#endif
 
 	/* Map texture; coordinates wrap (they are kept inside the map by hand
 	 * in the other repeat modes). Q = 1. Set PRIM once for all strips. */
@@ -2840,9 +2946,9 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 			int xmin = aa < 0 ? X0 + aa * n : X0, ymin = cc < 0 ? Y0 + cc * n : Y0;
 #ifdef _MIPS_ARCH_R5900
 			int xb = (xmin >> 18) << 18, yb = (ymin >> 18) << 18;
-			m7_strip_vu0((int)Left * xs, (int)Right * xs, (int)Line, z,
+			m7_strip_vu1((int)Left * xs, (int)Right * xs, (int)Line, z,
 				     ((X0 - xb) << 1) + 1, ((Y0 - yb) << 1) + 1,
-				     ((X0 + aa * n - xb) << 1) + 1, ((Y0 + cc * n - yb) << 1) + 1);
+				     ((X0 + aa * n - xb) << 1) + 1, ((Y0 + cc * n - yb) << 1) + 1, VU1_PC_M7_MAP);
 #else
 			float xbase = (float)((xmin >> 18) << 18), ybase = (float)((ymin >> 18) << 18);
 			m7_strip((int)Left * xs, (int)Right * xs, (int)Line, z, M7_S(0), M7_T(0), M7_S(n), M7_T(n));
@@ -2859,9 +2965,9 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 		if (i1 > i0)
 		{
 #ifdef _MIPS_ARCH_R5900
-			m7_strip_vu0(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z,
+			m7_strip_vu1(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z,
 				     ((X0 + aa * i0) << 1) + 1, ((Y0 + cc * i0) << 1) + 1,
-				     ((X0 + aa * i1) << 1) + 1, ((Y0 + cc * i1) << 1) + 1);
+				     ((X0 + aa * i1) << 1) + 1, ((Y0 + cc * i1) << 1) + 1, VU1_PC_M7_MAP);
 #else
 			m7_strip(((int)Left + i0) * xs, ((int)Left + i1) * xs, (int)Line, z, M7_S(i0), M7_T(i0), M7_S(i1), M7_T(i1));
 #endif
@@ -2909,7 +3015,7 @@ static void s9x_gs_mode7_pass(uint32 Left, uint32 Right, unsigned z, bool8 math,
 		{
 			const M7OutStrip &os = m7_out_strips[i];
 #ifdef _MIPS_ARCH_R5900
-			m7_strip_vu0_char0(os.x0, os.x1, os.y, z, os.sx0, os.ty0, os.sx1, os.ty1);
+			m7_strip_vu1(os.x0, os.x1, os.y, z, os.sx0, os.ty0, os.sx1, os.ty1, VU1_PC_M7_CH0);
 #else
 			m7_strip(os.x0, os.x1, os.y, z,
 				 (float)os.sx0 * (0.5f / (512.0f * 256.0f)),
@@ -3771,7 +3877,7 @@ void ps2_gs_overlay_text(int x, int y, const char *s, int width, int height)
 		int v0 = (FONT_ATLAS_Y + (gi >> 4) * 9) * 16 + 8;
 		if (!run_tag)
 		{
-			need(1 + TILE_QW * 32);
+			direct_ensure(1 + TILE_QW * 32);
 			run_tag = sp;
 			run_nreg = TILE_REGS;
 			sp[1] = (u64)GIF_REG_UV | ((u64)GIF_REG_XYZ2 << 4) | ((u64)GIF_REG_UV << 8) |
@@ -3909,9 +4015,7 @@ static void compare(int width, int height)
 	if (!back || (width != 256 && width != 512) || height > 240)
 		return;
 
-	stream_send();
-	dma_wait_fast();
-	ps2_video_settle();
+	stream_sync_idle();
 	PS2_STAGE("gs: reading the picture back");
 	if (!ps2_screenshot(back, (unsigned)(vram->target >> 6), 0, 0, 512, 240, GS_PSM_16))
 		return;
@@ -3985,9 +4089,7 @@ static void picture_crc(int width, int height)
 		back = (uint16 *)memalign(64, 512 * 240 * 2);
 	if (!back || height > 240)
 		return;
-	stream_send();
-	dma_wait_fast();
-	ps2_video_settle();
+	stream_sync_idle();
 	if (!ps2_screenshot(back, (unsigned)(vram->target >> 6), 0, 0, 512, 240, GS_PSM_16))
 		return;
 	uint32 h = 2166136261u;
@@ -4048,7 +4150,7 @@ void ps2_gs_frame_end(int width, int height)
 	const void *present;
 	unsigned qw = ps2_video_present_commands(&present, width, height);
 	run_close();
-	need(qw);
+	direct_ensure(qw);
 	memcpy(sp, present, qw * 16);
 	sp += qw * 2;
 	/* (they leave their own drawing state behind) */
@@ -4098,6 +4200,8 @@ void ps2_gs_enable(bool on)
 	}
 	ps2_video_set_gs_layout(on ? 1 : 0);
 	enabled = on && ps2_video_gs_vram() != NULL;
+	if (enabled)
+		vu1_init();
 	frame_open = false;
 	band_active = false;
 	ps2_gs_reset();

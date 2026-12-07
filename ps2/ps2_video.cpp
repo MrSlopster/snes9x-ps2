@@ -140,6 +140,7 @@ void ps2_video_settle(void)
 	if (awaiting < 0)
 		return;
 	dma_wait_fast();
+	dma_channel_wait(DMA_CHANNEL_VIF1, 0);
 	for (;;)
 	{
 		DIntr();

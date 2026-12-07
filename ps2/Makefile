@@ -49,8 +49,8 @@ IRX_OBJS = $(IRX_MODULES:%=irx_%.o) irx_snesspu.o
 EE_OBJS = \
 	$(IRX_OBJS) ps2_iop.o \
 	ps2_main.o ps2_menu.o ps2_config.o ps2_rom.o ps2_prof.o ps2_net.o \
-	ps2_jit.o ps2_jit_asm.o cpuexec.o ps2_idle.o ps2_sa1_jit_asm.o ps2_gsu_jit_asm.o \
-	ps2_smp_jit.o ps2_smp_jit_asm.o ps2_watchdog.o ps2_spad.o ps2_gs.o ps2_spu.o ps2_spu_core.o ps2_brr_adpcm.o ps2_video.o ps2_controls.o ps2_input_map.o ps2_dirs.o s9x_sound_driver_audsrv.o \
+	ps2_jit.o ps2_jit_asm.o cpuexec.o ps2_sa1_jit_asm.o ps2_gsu_jit_asm.o ps2_idle.o \
+	ps2_smp_jit.o ps2_smp_jit_asm.o ps2_watchdog.o ps2_spad.o ps2_vu1_tiles_bin.o ps2_gs.o ps2_spu.o ps2_spu_core.o ps2_brr_adpcm.o ps2_video.o ps2_controls.o ps2_input_map.o ps2_dirs.o s9x_sound_driver_audsrv.o \
 	apu.o bapu-dsp-sdsp.o bapu-smp-smp.o bapu-smp-smp_state.o \
 	bsx.o c4.o c4emu.o cheats.o cheats2.o clip.o conffile.o \
 	controls.o cpu.o cpuops.o crosshairs.o dma.o \
@@ -77,8 +77,16 @@ PORT_OBJS = $(filter ps2_%.o s9x_sound_driver_audsrv.o,$(EE_OBJS))
 $(PORT_OBJS): $(wildcard ps2_*.h) s9x_sound_driver_audsrv.h snesspu/snesspu.h
 
 clean:
-	rm -f $(EE_OBJS) $(EE_BIN) $(IRX_OBJS:.o=.c)
+	rm -f $(EE_OBJS) $(EE_BIN) $(IRX_OBJS:.o=.c) ps2_vu1_tiles.bin ps2_vu1_tiles_bin.c
 	$(MAKE) -C snesspu clean
+
+ps2_vu1_tiles.bin: ps2_vu1_tiles.vsm
+	dvp-as $< -o ps2_vu1_tiles.vu.o
+	mips64r5900el-ps2-elf-objcopy -O binary -j .vutext ps2_vu1_tiles.vu.o $@
+	rm -f ps2_vu1_tiles.vu.o
+
+ps2_vu1_tiles_bin.c: ps2_vu1_tiles.bin
+	$(PS2SDK)/bin/bin2c $< $@ ps2_vu1_tiles_bin
 
 irx_%.c: $(PS2SDK)/iop/irx/%.irx
 	$(PS2SDK)/bin/bin2c $< $@ $*_irx

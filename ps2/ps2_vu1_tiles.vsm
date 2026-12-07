@@ -1,0 +1,150 @@
+/* PS2 VU1 Hardware Tile / Sprite / OPT & Mode 7 Strip Vertex Expander
+ *
+ * Entry 0 (PC = 0, byte offset 0x000): ps2_vu1_tiles_start
+ *   Expands compact 16-byte (8 x int16) tile descriptors streamed via VIF1
+ *   UNPACK V4_16 (signed, double-buffered BASE=0, OFFSET=508) into PACKED
+ *   4-register GS SPRITE packets (UV, XYZ2, UV, XYZ2) -> XGKICK Path 1.
+ *   Batch max: N <= 80 tiles (160 in + 1 tag + 320 out = 481 <= 508 QWs).
+ *
+ * Entry 1 (PC = 40, byte offset 0x140): ps2_vu1_m7_map
+ * Entry 2 (PC = 42, byte offset 0x150): ps2_vu1_m7_ch0
+ *   Expands compact 32-byte (2 x V4_32) Mode 7 scanline strip descriptors
+ *   streamed via VIF1 UNPACK V4_32 (double-buffered BASE=0, OFFSET=508)
+ *   into PACKED 8-register GS TRIANGLE_STRIP packets (ST, XYZ3, ST, XYZ3,
+ *   ST, XYZ2, ST, XYZ2 using XYZ2 ADC=1/0) -> XGKICK Path 1.
+ *   Batch max: N <= 48 strips (96 in + 1 tag + 384 out = 481 <= 508 QWs).
+ *
+ * Static constants in VU1 Data Memory (uploaded once at init):
+ *   QW 1019: [2^-19, 2^-19, 2^-19, 2^-19]  (Mode 7 1024x1024 map ST scale)
+ *   QW 1020: [2^-18, 2^-17, 2^-18, 2^-17]  (Mode 7 512x256 char-0 ST scale)
+ *   QW 1021: Mode 7 GIFtag: PACKED, NREG=8, REGS=8x{ST,XYZ2} (0x52525252), EOP=1
+ *   QW 1022: [0.5f, 0.5f, 2048.0f, 2048.0f]
+ *   QW 1023: Tile GIFtag:   PACKED, NREG=4, REGS=2x{UV,XYZ2} (0x00005353), EOP=1
+ *
+ * All FMAC RAW dependencies are spaced >= 4 cycles apart (zero hazards).
+ */
+
+.vu
+.align 4
+
+.global ps2_vu1_tiles_start
+.global ps2_vu1_m7_map
+.global ps2_vu1_m7_ch0
+.global ps2_vu1_tiles_end
+
+/* ---- Entry 0 (PC = 0): Tiles / Sprites / OPT (N <= 80) ---- */
+ps2_vu1_tiles_start:
+    NOP                              XTOP      vi01                ; buffer base (0 or 508)
+    NOP                              XITOP     vi04                ; tile count N (1..80)
+    NOP                              LQ.xyzw   vf01, 1022(vi00)    ; [0.5, 0.5, 2048.0, 2048.0]
+    NOP                              LQ.xyzw   vf02, 1023(vi00)    ; Tile GIFtag template
+    SUB.xyzw  vf03, vf00, vf00       ILW.x     vi07, 1023(vi00)    ; vf03 = [0,0,0,0], vi07 = 0x8000
+    NOP                              IADDIU    vi05, vi01, 160     ; out_base = XTOP + 160
+    NOP                              IOR       vi06, vi04, vi07    ; N | 0x8000 (EOP | NLOOP)
+    NOP                              IADDIU    vi02, vi01, 0       ; in_ptr = XTOP
+    NOP                              SQ.xyzw   vf02, 0(vi05)       ; write GIFtag template
+    NOP                              IADDIU    vi03, vi05, 1       ; out_ptr = XTOP + 161
+    NOP                              ISW.x     vi06, 0(vi05)       ; patch NLOOP | EOP
+
+tile_loop:
+    NOP                              LQ.xyzw   vf04, 0(vi02)       ; T0:  [u0_p, v0_p, x0, y0]
+    ITOF0.xyzw vf04, vf04            LQ.xyzw   vf05, 1(vi02)       ; T1:  vf04->flt (T5), load [du,dv,dx,z]
+    ITOF0.xyz  vf05, vf05            MR32.z    vf09, vf05          ; T2:  vf05.xyz->flt (T6), vf09.z = raw int z
+    NOP                              IADDIU    vi02, vi02, 2       ; T3:  in_ptr += 2
+    NOP                              ISUBIU    vi04, vi04, 1       ; T4:  count -= 1
+    ADD.xyzw   vf07, vf04, vf01      NOP                           ; T5:  [u0+.5, v0+.5, x0+2048, y0+2048] (T9)
+    ABS.y      vf06, vf05            NOP                           ; T6:  vf06.y = |dv| = dy (T10)
+    NOP                              MOVE.z    vf10, vf09          ; T7:  XYZ0.z = raw int z
+    NOP                              MOVE.z    vf11, vf09          ; T8:  XYZ1.z = raw int z
+    ADD.xy     vf08, vf07, vf05      MOVE.w    vf10, vf03          ; T9:  vf08.xy = [u1+.5, v1+.5] (T13), XYZ0.w = 0
+    ADDz.z     vf08, vf07, vf05z     MOVE.w    vf11, vf03          ; T10: vf08.z  = x1+2048 (T14), XYZ1.w = 0
+    ADDy.w     vf08, vf07, vf06y     NOP                           ; T11: vf08.w  = y1+2048 (T15)
+    FTOI4.xyzw vf07, vf07            NOP                           ; T12: vf07 = [u0, v0, X0, Y0] 12.4 (T16)
+    FTOI4.xy   vf08, vf08            NOP                           ; T13: vf08.xy = [u1, v1] 10.4 (T17)
+    FTOI4.z    vf08, vf08            NOP                           ; T14: vf08.z  = X1 12.4 (T18)
+    FTOI4.w    vf08, vf08            NOP                           ; T15: vf08.w  = Y1 12.4 (T19)
+    NOP                              SQ.xyzw   vf07, 0(vi03)       ; T16: store UV0
+    NOP                              MR32.xyzw vf12, vf07          ; T17: vf12 = [v0, X0, Y0, u0]
+    NOP                              MR32.xy   vf10, vf12          ; T18: XYZ0.xy = [X0, Y0] (zw = [z, 0])
+    NOP                              SQ.xyzw   vf10, 1(vi03)       ; T19: store XYZ0
+    NOP                              SQ.xyzw   vf08, 2(vi03)       ; T20: store UV1
+    NOP                              MR32.xyzw vf13, vf08          ; T21: vf13 = [v1, X1, Y1, u1]
+    NOP                              MR32.xy   vf11, vf13          ; T22: XYZ1.xy = [X1, Y1] (zw = [z, 0])
+    NOP                              SQ.xyzw   vf11, 3(vi03)       ; T23: store XYZ1
+    NOP                              IBNE      vi04, vi00, tile_loop ; T24: loop while count != 0
+    NOP                              IADDIU    vi03, vi03, 4       ; T25: delay slot: out_ptr += 4
+
+    NOP                              XGKICK    vi05                ; kick GIFtag + 4*N QWs to GS Path 1
+    NOP[E]                           NOP                           ; end microprogram (after XGKICK so VIF_FLUSH waits!)
+    NOP                              NOP                           ; mandatory [E] delay slot
+
+/* ---- Entry 1 (PC = 40): Mode 7 1024x1024 Map Strips (N <= 48) ---- */
+ps2_vu1_m7_map:
+    NOP                              B         m7_common
+    NOP                              LQ.xyzw   vf14, 1019(vi00)    ; [2^-19, 2^-19, 2^-19, 2^-19]
+
+/* ---- Entry 2 (PC = 42): Mode 7 512x256 Char-0 Strips (N <= 48) ---- */
+ps2_vu1_m7_ch0:
+    NOP                              LQ.xyzw   vf14, 1020(vi00)    ; [2^-18, 2^-17, 2^-18, 2^-17]
+
+m7_common:
+    NOP                              XTOP      vi01                ; buffer base (0 or 508)
+    NOP                              XITOP     vi04                ; strip count N (1..48)
+    NOP                              LQ.xyzw   vf01, 1022(vi00)    ; [0.5, 0.5, 2048.0, 2048.0]
+    NOP                              LQ.xyzw   vf02, 1021(vi00)    ; Mode 7 GIFtag template
+    SUB.xyzw  vf03, vf00, vf00       ILW.x     vi07, 1021(vi00)    ; vf03 = [0,0,0,0], vi07 = 0x8000
+    NOP                              MR32.w    vf15, vf02          ; vf15.w = 0x00008000 (ADC=1 -> XYZ3!)
+    NOP                              MR32.z    vf16, vf00          ; vf16.z = 1.0f (Q=1.0 for PACKED ST)
+    NOP                              IADDIU    vi05, vi01, 96      ; out_base = XTOP + 96
+    NOP                              IOR       vi06, vi04, vi07    ; N | 0x8000 (EOP | NLOOP)
+    NOP                              IADDIU    vi02, vi01, 0       ; in_ptr = XTOP
+    NOP                              SQ.xyzw   vf02, 0(vi05)       ; write Mode 7 GIFtag template
+    NOP                              IADDIU    vi03, vi05, 1       ; out_ptr = XTOP + 97
+    NOP                              ISW.x     vi06, 0(vi05)       ; patch NLOOP | EOP
+
+m7_loop:
+    NOP                              LQ.xyzw   vf04, 0(vi02)       ; T0:  [x0, x1, y, z] (int32)
+    ITOF0.xyz  vf04, vf04            LQ.xyzw   vf05, 1(vi02)       ; T1:  vf04.xyz->flt (T5), load [sx0,ty0,sx1,ty1]
+    ITOF0.xyzw vf05, vf05            MR32.z    vf09, vf04          ; T2:  vf05->flt (T6), vf09.z = raw int z
+    NOP                              IADDIU    vi02, vi02, 2       ; T3:  in_ptr += 2
+    NOP                              ISUBIU    vi04, vi04, 1       ; T4:  count -= 1
+    ADDz.xyz   vf06, vf04, vf01z     NOP                           ; T5:  [x0+2048, x1+2048, y+2048] (T9)
+    MUL.xyzw   vf07, vf05, vf14      NOP                           ; T6:  [s0, t0, s1, t1] (T10)
+    NOP                              MOVE.z    vf10, vf09          ; T7:  XYZ00.z = z
+    NOP                              MOVE.z    vf11, vf09          ; T8:  XYZ10.z = z
+    ADDz.w     vf06, vf00, vf06z     MOVE.z    vf12, vf09          ; T9:  vf06.w = y+2049 (T13), XYZ01.z = z
+    FTOI4.xyz  vf06, vf06            MOVE.z    vf13, vf09          ; T10: vf06.xyz = [X0, X1, Y0] (T14), XYZ11.z = z
+    NOP                              MOVE.xy   vf08, vf07          ; T11: ST0.xy = [s0, t0]
+    NOP                              MR32.xyzw vf17, vf07          ; T12: vf17 = [t0, s1, t1, s0]
+    FTOI4.w    vf06, vf06            MOVE.z    vf08, vf16          ; T13: vf06.w = Y1 (T17), ST0.z = 1.0f
+    NOP                              MR32.xy   vf09, vf17          ; T14: ST1.xy = [s1, t1]
+    NOP                              MOVE.z    vf09, vf16          ; T15: ST1.z = 1.0f
+    NOP                              SQ.xyzw   vf08, 0(vi03)       ; T16: store ST0 (v0)
+    NOP                              MR32.xyzw vf18, vf06          ; T17: vf18 = [X1, Y0, Y1, X0]
+    NOP                              MOVE.x    vf10, vf06          ; T18: XYZ00.x = X0
+    NOP                              MOVE.y    vf10, vf18          ; T19: XYZ00.y = Y0
+    NOP                              MOVE.w    vf10, vf15          ; T20: XYZ00.w = ADC1 (XYZ3)
+    NOP                              SQ.xyzw   vf10, 1(vi03)       ; T21: store XYZ00 (v0)
+    NOP                              SQ.xyzw   vf09, 2(vi03)       ; T22: store ST1 (v1)
+    NOP                              MOVE.xy   vf11, vf18          ; T23: XYZ10.xy = [X1, Y0]
+    NOP                              MOVE.w    vf11, vf15          ; T24: XYZ10.w = ADC1 (XYZ3)
+    NOP                              SQ.xyzw   vf11, 3(vi03)       ; T25: store XYZ10 (v1)
+    NOP                              SQ.xyzw   vf08, 4(vi03)       ; T26: store ST0 (v2)
+    NOP                              MR32.xyzw vf19, vf18          ; T27: vf19 = [Y0, Y1, X0, X1]
+    NOP                              MOVE.x    vf12, vf06          ; T28: XYZ01.x = X0
+    NOP                              MOVE.y    vf12, vf19          ; T29: XYZ01.y = Y1
+    NOP                              MOVE.w    vf12, vf03          ; T30: XYZ01.w = 0 (XYZ2)
+    NOP                              SQ.xyzw   vf12, 5(vi03)       ; T31: store XYZ01 (v2)
+    NOP                              SQ.xyzw   vf09, 6(vi03)       ; T32: store ST1 (v3)
+    NOP                              MOVE.x    vf13, vf18          ; T33: XYZ11.x = X1
+    NOP                              MOVE.y    vf13, vf19          ; T34: XYZ11.y = Y1
+    NOP                              MOVE.w    vf13, vf03          ; T35: XYZ11.w = 0 (XYZ2)
+    NOP                              SQ.xyzw   vf13, 7(vi03)       ; T36: store XYZ11 (v3)
+    NOP                              IBNE      vi04, vi00, m7_loop ; T37: loop while count != 0
+    NOP                              IADDIU    vi03, vi03, 8       ; T38: delay slot: out_ptr += 8
+
+    NOP                              XGKICK    vi05                ; kick GIFtag + 8*N QWs to GS Path 1
+    NOP[E]                           NOP                           ; end microprogram (after XGKICK so VIF_FLUSH waits!)
+    NOP                              NOP                           ; mandatory [E] delay slot
+
+ps2_vu1_tiles_end:
