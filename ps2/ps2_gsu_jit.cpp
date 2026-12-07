@@ -319,12 +319,86 @@ static bool gsu_is_safe_delay_slot(uint8_t op)
 	}
 }
 
+static inline bool gsu_is_prefix_op(uint8_t op)
+{
+	return (op >= 0x10 && op <= 0x2f) || (op >= 0x3d && op <= 0x3f) || (op >= 0xb0 && op <= 0xbf);
+}
+
+static inline void gsu_apply_prefix(uint8_t op, uint32_t &sreg, uint32_t &dreg, uint32_t &alt, uint32_t &flag_b)
+{
+	uint32_t n = op & 0x0Fu;
+	if (op <= 0x1f)
+		dreg = n;
+	else if (op <= 0x2f)
+	{
+		flag_b = 1;
+		sreg = dreg = n;
+	}
+	else if (op <= 0x3f)
+	{
+		alt = (op == 0x3d) ? 1u : (op == 0x3e) ? 2u : 3u;
+		flag_b = 0;
+	}
+	else
+		sreg = n;
+}
+
+static bool gsu_can_inline_prefixed_1byte(uint8_t op2, uint8_t ds_op)
+{
+	uint32_t sreg = 0, dreg = 0, alt = 0, flag_b = 0;
+	gsu_apply_prefix(ds_op, sreg, dreg, alt, flag_b);
+	if (flag_b)
+	{
+		if (op2 >= 0x10 && op2 <= 0x1e) return true; /* MOVE Rn (n != 15) */
+		if (op2 >= 0xb0 && op2 <= 0xbf) return dreg != 15u; /* MOVES */
+	}
+	if (op2 == 0x4c && (alt & 1))
+		return false; /* RPIX */
+	switch (op2)
+	{
+	case 0x01:
+	case 0x03:
+	case 0x04:
+	case 0x30 ... 0x3b:
+	case 0x40 ... 0x4b:
+	case 0x4c:
+	case 0x4d:
+	case 0x4e:
+	case 0x4f:
+	case 0x50 ... 0x5f:
+	case 0x60 ... 0x6f:
+	case 0x70 ... 0x7f:
+	case 0x80 ... 0x8f:
+	case 0x90:
+	case 0x95:
+	case 0x96:
+	case 0x97:
+	case 0x9e:
+	case 0x9f:
+	case 0xc0 ... 0xcf:
+	case 0xd0 ... 0xdf:
+	case 0xe0 ... 0xef:
+	{
+		bool writes_dreg = !(op2 == 0x01 || (op2 >= 0x30 && op2 <= 0x3b) || op2 == 0x4c || op2 == 0x4e ||
+		                     (op2 >= 0x60 && op2 <= 0x6f && alt == 3) || op2 == 0x90 ||
+		                     (op2 >= 0xd0 && op2 <= 0xdf) || (op2 >= 0xe0 && op2 <= 0xee));
+		return !(writes_dreg && dreg == 15u);
+	}
+	default:
+		return false;
+	}
+}
+
 struct GsuTakenStub
 {
 	uint32_t *br_insn;
 	uint16_t target_pc;
 	uint8_t ds_op;
-	uint8_t kind; /* 0 = self-loop w/ inline ds_op, 1 = external NOP chain, 2 = raw exit w/ ds_op, 3 = dynamic LOOP self-check */
+	uint8_t kind; /* 0 = self-loop w/ inline ds_op, 1 = external safe ds_op chain, 2 = raw exit w/ ds_op,
+	               * 3 = dynamic LOOP self-check, 4 = inline BRA self-loop patch,
+	               * 5 = prefix ds_op self-loop (target == start_pc+1 && prg[start_pc]==ds_op),
+	               * 6 = prefix ds_op direct link (prg[target-1]==ds_op),
+	               * 7 = prefix ds_op + inline 1-byte op2 at target + direct link (target+1) */
 	int32_t pending_cyc;
 };
 
@@ -509,6 +583,67 @@ struct GsuCompileCtx
 		}
 
 		/* Cold path: exit cleanly BEFORE ds_op so interpreter handles cache fill / boundary */
+		e.patch_br(br_cold);
+		if (branch_cyc != 0)
+			e.addiu(R_S1, R_S1, -branch_cyc);
+		e.sw(R_A0, 15 * 4, R_S0);
+		e.li16(R_T1, ds_op);
+		e.j((const void *)ps2_gsu_jit_exit_raw);
+		e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+	}
+
+	inline int32_t prefixed_1byte_extra_cycles(uint8_t op2, uint8_t ds_op) const
+	{
+		uint32_t sreg = 0, dreg = 0, alt = 0, flag_b = 0;
+		gsu_apply_prefix(ds_op, sreg, dreg, alt, flag_b);
+		if ((op2 >= 0x30 && op2 <= 0x3b) || (op2 >= 0x40 && op2 <= 0x4b))
+			return (alt & 1) ? (int32_t)cost_mem : (int32_t)(cost_mem << 1);
+		if (op2 == 0x4c) return (int32_t)cost_plot;
+		if (op2 >= 0x80 && op2 <= 0x8f) return (int32_t)cost_mult;
+		if (op2 == 0x90) return (int32_t)(cost_mem << 1);
+		if (op2 == 0x9f) return (int32_t)cost_fmult;
+		if (op2 == 0xef) return (int32_t)cost_mem;
+		return 0;
+	}
+
+	/* Emit check_target(target) + inline prefixed 1-byte op2 at target + direct link to target+1.
+	 * Preconditions: (target & 0xF) != 0xF (so target & target+1 share a cache line),
+	 * gsu_can_inline_prefixed_1byte(prg[target], ds_op) == true, and caller included
+	 * (branch_cyc + 2*f_cost + prefixed_1byte_extra_cycles(prg[target], ds_op)) in max_cyc! */
+	void emit_checked_prefixed_chain(uint16_t target, uint8_t ds_op, int32_t branch_cyc)
+	{
+		e.jal((const void *)ps2_gsu_jit_check_target);
+		e.li16(R_A0, target);
+		uint32_t *br_cold = e.beq(R_V0, R_ZERO);
+		e.nop();
+
+		uint32_t sreg = 0, dreg = 0, alt = 0, flag_b = 0;
+		gsu_apply_prefix(ds_op, sreg, dreg, alt, flag_b);
+		uint8_t op2 = prg[target];
+		uint16_t next_pc = (uint16_t)(target + 1u);
+		int32_t extra = 0;
+		if (flag_b && op2 >= 0x10 && op2 <= 0x1e)
+		{
+			load_reg(R_T0, sreg, next_pc);
+			store_reg(R_T0, op2 & 0x0Fu);
+		}
+		else if (flag_b && op2 >= 0xb0 && op2 <= 0xbf)
+		{
+			load_reg(R_S3, op2 & 0x0Fu, next_pc);
+			e.move(R_S2, R_S3);
+			e.andi(R_T0, R_S3, 0x80);
+			e.sll(R_S7, R_T0, 16);
+			store_reg(R_S3, dreg);
+		}
+		else
+		{
+			extra = emit_simple_1byte(op2, sreg, dreg, alt, next_pc);
+		}
+		int32_t tot = branch_cyc + (int32_t)(f_cost * 2u) + extra;
+		if (tot != 0)
+			e.addiu(R_S1, R_S1, -tot);
+		emit_direct_link(next_pc);
+
 		e.patch_br(br_cold);
 		if (branch_cyc != 0)
 			e.addiu(R_S1, R_S1, -branch_cyc);
@@ -1065,6 +1200,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 	int insns = 0;
 	bool ended = false;
 	bool stopped_by_lines = false;
+	bool stop_after_clean = false;
 
 	auto save_clean = [&]() {
 		clean_p = c.e.p;
@@ -1097,7 +1233,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		if (is_clean)
 		{
 			save_clean();
-			if (insns >= GSU_MAX_INSNS || c.pc >= 0xFFE8u || c.num_stubs >= 14)
+			if (stop_after_clean || insns >= GSU_MAX_INSNS || c.pc >= 0xFFE8u || c.num_stubs >= 14)
 				break;
 		}
 		else if (c.pc >= 0xFFE8u)
@@ -1243,6 +1379,35 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 				c.pending_cyc = 0;
 				c.emit_checked_ds_chain(true, target, ds_op, bcyc);
 			}
+			else if (gsu_is_prefix_op(ds_op) && target == (uint16_t)(c.start_pc + 1u) && c.prg[c.start_pc] == ds_op)
+			{
+				c.flush_cyc();
+				GsuTakenStub &st = c.stubs[c.num_stubs++];
+				st.br_insn = c.e.p;
+				st.target_pc = c.start_pc;
+				st.ds_op = 0;
+				st.kind = 4;
+				st.pending_cyc = 0;
+				c.e.nop();
+				c.e.nop();
+				c.e.nop();
+				c.e.j((const void *)c.body_top);
+				c.e.nop();
+			}
+			else if (gsu_is_prefix_op(ds_op) && target > 0u && target - 1u < 0xFFE8u && c.prg[target - 1u] == ds_op)
+			{
+				c.flush_cyc();
+				c.emit_direct_link((uint16_t)(target - 1u));
+			}
+			else if (gsu_is_prefix_op(ds_op) && (target & 0xFu) != 0xFu && target < 0xFFE8u &&
+			         gsu_can_inline_prefixed_1byte(c.prg[target], ds_op))
+			{
+				int32_t tcyc = c.total_cyc + (int32_t)(c.f_cost * 2u) + c.prefixed_1byte_extra_cycles(c.prg[target], ds_op);
+				if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+				int32_t bcyc = c.pending_cyc;
+				c.pending_cyc = 0;
+				c.emit_checked_prefixed_chain(target, ds_op, bcyc);
+			}
 			else
 			{
 				c.flush_cyc();
@@ -1270,10 +1435,12 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			uint8_t ds_op = c.prg[(uint16_t)(c.pc + 2u)];
 			uint16_t target = (uint16_t)(c.pc + 2 + (int)disp);
 			uint16_t fall = (uint16_t)(c.pc + 3u);
+			bool ds_is_prefix = gsu_is_prefix_op(ds_op);
+			bool is_self_tgt = (target == c.start_pc) || (ds_is_prefix && target == (uint16_t)(c.start_pc + 1u));
 			bool fall_hot = c.lines_fit(c.min_pc, fall) &&
-			                (target != c.start_pc || (fall >> 4) == ((uint16_t)(c.pc + 2u) >> 4));
+			                (!is_self_tgt || (fall >> 4) == ((uint16_t)(c.pc + 2u) >> 4));
 
-			if (!gsu_is_safe_delay_slot(ds_op))
+			if (!gsu_is_safe_delay_slot(ds_op) && !ds_is_prefix)
 			{
 				/* Rare non-simple delay slot: stop before branch */
 				restore_clean();
@@ -1292,7 +1459,30 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			st.target_pc = target;
 			st.ds_op = ds_op;
 			st.pending_cyc = c.pending_cyc;
-			if (target == c.start_pc)
+			if (ds_is_prefix)
+			{
+				if (target == (uint16_t)(c.start_pc + 1u) && c.prg[c.start_pc] == ds_op)
+				{
+					st.kind = 5;
+				}
+				else if (target > 0u && target - 1u < 0xFFE8u && c.prg[target - 1u] == ds_op)
+				{
+					st.kind = 6;
+				}
+				else if ((target & 0xFu) != 0xFu && target < 0xFFE8u &&
+				         gsu_can_inline_prefixed_1byte(c.prg[target], ds_op))
+				{
+					st.kind = 7;
+					int32_t tcyc = c.total_cyc + (int32_t)(c.f_cost * 2u) +
+					               c.prefixed_1byte_extra_cycles(c.prg[target], ds_op);
+					if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+				}
+				else
+				{
+					st.kind = 2;
+				}
+			}
+			else if (target == c.start_pc)
 			{
 				st.kind = 0; /* self-loop w/ inline ds_op */
 				int32_t tcyc = c.total_cyc + (int32_t)c.f_cost + c.ds_extra_cycles(ds_op);
@@ -1318,6 +1508,18 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 				insns++;
 				ended = true;
 				break;
+			}
+
+			if (ds_is_prefix)
+			{
+				/* Fallthrough path: fold prefix ds_op at compile time (0 R5900 insns!) */
+				gsu_apply_prefix(ds_op, sreg, dreg, alt, flag_b);
+				c.add_cyc((int32_t)c.f_cost);
+				c.pc = fall;
+				insns++;
+				if (target < fall)
+					stop_after_clean = true;
+				continue;
 			}
 
 			/* Fallthrough path: execute ds_op inline, charge fetch of `fall`, continue compiling at `fall`! */
@@ -1583,6 +1785,20 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 					c.pending_cyc = 0;
 					c.emit_checked_ds_chain(true, imm16, ds_op, bcyc);
 				}
+				else if (gsu_is_prefix_op(ds_op) && imm16 > 0u && imm16 - 1u < 0xFFE8u && c.prg[imm16 - 1u] == ds_op)
+				{
+					c.flush_cyc();
+					c.emit_direct_link((uint16_t)(imm16 - 1u));
+				}
+				else if (gsu_is_prefix_op(ds_op) && (imm16 & 0xFu) != 0xFu && imm16 < 0xFFE8u &&
+				         gsu_can_inline_prefixed_1byte(c.prg[imm16], ds_op))
+				{
+					int32_t tcyc = c.total_cyc + (int32_t)(c.f_cost * 2u) + c.prefixed_1byte_extra_cycles(c.prg[imm16], ds_op);
+					if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+					int32_t bcyc = c.pending_cyc;
+					c.pending_cyc = 0;
+					c.emit_checked_prefixed_chain(imm16, ds_op, bcyc);
+				}
 				else
 				{
 					c.flush_cyc();
@@ -1755,6 +1971,30 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			/* R13 != start_pc: still inline ds_op and chain directly to R13! */
 			c.e.patch_br(br_other);
 			c.emit_checked_ds_chain(false, 0, st.ds_op, st.pending_cyc);
+		}
+		else if (st.kind == 5)
+		{
+			/* Prefix ds_op self-loop (target == start_pc + 1 && prg[start_pc] == ds_op) */
+			if (st.pending_cyc != 0)
+				c.e.addiu(R_S1, R_S1, -st.pending_cyc);
+			c.e.slti(R_AT, R_S1, c.max_cyc + 1);
+			uint32_t *br_ex = c.e.bne(R_AT, R_ZERO);
+			c.e.patch_br_to(br_ex, exit_start);
+			c.e.nop();
+			c.e.j((const void *)c.body_top);
+			c.e.nop();
+		}
+		else if (st.kind == 6)
+		{
+			/* Prefix ds_op matches prg[target - 1]: direct link to target - 1! */
+			if (st.pending_cyc != 0)
+				c.e.addiu(R_S1, R_S1, -st.pending_cyc);
+			c.emit_direct_link((uint16_t)(st.target_pc - 1u));
+		}
+		else if (st.kind == 7)
+		{
+			/* Prefix ds_op + inline 1-byte op2 at target + direct link to target + 1 */
+			c.emit_checked_prefixed_chain(st.target_pc, st.ds_op, st.pending_cyc);
 		}
 	}
 

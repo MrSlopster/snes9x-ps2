@@ -173,14 +173,14 @@ uint8  S9xGSCGRAMDirty8 = 1u;
 uint32 S9xGSObjGen = 1u;
 #endif
 
-static void clut_small(int cbp, const uint16 *colours, unsigned n)
+static __attribute__((noinline)) void clut_small(int cbp, const uint16 *colours, unsigned n)
 {
 	uint16 *img = (uint16 *)image(cbp, 1, GS_PSM_16, 0, 0, 8, 2, 32);
 	for (unsigned j = 0; j < 16; j++)
 		img[j] = (uint16)((j && j < n) ? ((colours[j] & 0x7FFF) | 0x8000) : 0);
 }
 
-static void clut_256(int cbp, const uint16 *colours)
+static __attribute__((noinline)) void clut_256(int cbp, const uint16 *colours)
 {
 	uint16 tmp[256];
 	for (unsigned i = 0; i < 256; i++)
@@ -469,7 +469,7 @@ static inline u64 mmi_m7_1row(const uint8 *src16)
 }
 #endif
 
-static void tile_upload(const Atlas &a, unsigned n, const uint8 *pix)
+static __attribute__((noinline)) void tile_upload(const Atlas &a, unsigned n, const uint8 *pix)
 {
 	int x, y;
 	tile_xy(a, n, x, y);
@@ -923,7 +923,7 @@ static inline bool cw_inside(uint32 w, int x)
 static void flat_rect(int x0, int y0, int x1, int y1, unsigned z, unsigned rgb, unsigned alpha, int abe);
 
 /* Clear the "math applies" bit where the colour window forbids math. */
-static void cw_mask(void)
+static __attribute__((noinline)) void cw_mask(void)
 {
 	const bool forbid_inside = (cw_2130 & 0x30) == 0x20; /* else: outside */
 	int fbp = (band_hires ? vram->sub : vram->target) >> 11;
@@ -1128,7 +1128,7 @@ static inline void tile_emit(u64 tex0, u64 rgbaq, u64 uv0, u64 xyz0, u64 uv1, u6
 		run_close();
 }
 
-static void flush_obj_recs(void)
+static __attribute__((noinline)) void flush_obj_recs(void)
 {
 	if (!obj_count)
 		return;
@@ -1733,9 +1733,9 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 			if (tile_h8)
 			{
 				t = (HTile > 31) ? (b2 + (HTile & 0x1f)) : (b1 + HTile);
-				if (HPos & 7)
+				uint32 l = HPos & 7;
+				while (Width > 0)
 				{
-					uint32 l = HPos & 7;
 					uint32 w = 8 - l;
 					if (w > Width)
 						w = Width;
@@ -1751,36 +1751,15 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 					HTile++;
 					cur_x += (int)w;
 					Width -= w;
-				}
-				while (Width >= 8)
-				{
-					uint32 Tile = READ_WORD(t);
-					if (tile_v16)
-						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
-					emit_bg_tile(Tile, cur_x, 0, 8, (int)Y, line, (int)Lines, rgbaq);
-					t++;
-					if (HTile == 31)
-						t = b2;
-					else if (HTile == 63)
-						t = b1;
-					HTile++;
-					cur_x += 8;
-					Width -= 8;
-				}
-				if (Width)
-				{
-					uint32 Tile = READ_WORD(t);
-					if (tile_v16)
-						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
-					emit_bg_tile(Tile, cur_x, 0, (int)Width, (int)Y, line, (int)Lines, rgbaq);
+					l = 0;
 				}
 			}
 			else
 			{
 				t = (HTile > 63) ? (b2 + ((HTile >> 1) & 0x1f)) : (b1 + (HTile >> 1));
-				if (HPos & 7)
+				uint32 l = HPos & 7;
+				while (Width > 0)
 				{
-					uint32 l = HPos & 7;
 					uint32 w = 8 - l;
 					if (w > Width)
 						w = Width;
@@ -1797,30 +1776,7 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 					HTile++;
 					cur_x += (int)w;
 					Width -= w;
-				}
-				while (Width >= 8)
-				{
-					uint32 Tile = READ_WORD(t);
-					if (tile_v16)
-						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
-					Tile = GS_TILE_PLUS(Tile, (Tile & H_FLIP) ? (1u - (HTile & 1u)) : (HTile & 1u));
-					emit_bg_tile(Tile, cur_x, 0, 8, (int)Y, line, (int)Lines, rgbaq);
-					t += HTile & 1;
-					if (HTile == 63)
-						t = b2;
-					else if (HTile == 127)
-						t = b1;
-					HTile++;
-					cur_x += 8;
-					Width -= 8;
-				}
-				if (Width)
-				{
-					uint32 Tile = READ_WORD(t);
-					if (tile_v16)
-						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
-					Tile = GS_TILE_PLUS(Tile, (Tile & H_FLIP) ? (1u - (HTile & 1u)) : (HTile & 1u));
-					emit_bg_tile(Tile, cur_x, 0, (int)Width, (int)Y, line, (int)Lines, rgbaq);
+					l = 0;
 				}
 			}
 		}
@@ -2876,7 +2832,7 @@ static void band_math_span(int fbp, int dst_x_off, int xs, int x0, int x1, int y
 }
 
 /* Colour math for a standard (non-hires or Normal2x1) band. */
-static void band_math(void)
+static __attribute__((noinline)) void band_math(void)
 {
 	uint8 r2130 = Memory.FillRAM[0x2130], r2131 = Memory.FillRAM[0x2131];
 	if ((r2130 & 0x30) == 0x30 || !(r2131 & 0x3f))
@@ -2959,7 +2915,7 @@ static void gs_copy_rect(int dst_fbp, u32 fbm, int dx0, int dx1, int src_tbp, in
 
 /* Interleave 256-wide Even (sub[0..256]) and 256-wide Odd (sub[256..512])
  * into 512-wide vram->target, optionally running hi-res colour math first. */
-static void hires_compose(void)
+static __attribute__((noinline)) void hires_compose(void)
 {
 	int y0 = GFX.StartY, y1 = GFX.EndY + 1;
 	uint8 r2130 = Memory.FillRAM[0x2130], r2131 = Memory.FillRAM[0x2131];

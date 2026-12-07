@@ -378,49 +378,47 @@ ps2_gsu_plot_mode0:
 	.globl ps2_gsu_plot_mode1
 	.align 4
 ps2_gsu_plot_mode1:
-	lw	$8, OFF_R1($s0)
-	lw	$9, OFF_R2($s0)
-	lw	$12, OFF_POR($s0)
-	lw	$13, OFF_COLOR($s0)
+	lw	$8, OFF_R1($s0)		/* R1 */
+	lui	$24, %hi(.Lgsu_plot_pmask4)
+	lw	$9, OFF_R2($s0)		/* R2 */
+	addiu	$24, $24, %lo(.Lgsu_plot_pmask4)
+	lw	$12, OFF_POR($s0)	/* POR */
 	addiu	$10, $8, 1
-	sw	$10, OFF_R1($s0)
-	/* Fast path: neither PLOT_TRANSPARENT (1) nor PLOT_DITHER (2) set (100% of Yoshi!) */
-	andi	$14, $12, 3
-	bne	$14, $zero, .Lp1_por_slow
-	andi	$14, $13, 0x0F
-	beq	$14, $zero, .Lplot_done
-	andi	$9, $9, 0xFF
+	lw	$13, OFF_COLOR($s0)	/* COLOR */
+	andi	$8, $8, 0xFF		/* x */
+	sw	$10, OFF_R1($s0)	/* R1++ */
+	andi	$14, $12, 3		/* PLOT_TRANSPARENT | PLOT_DITHER */
 	lw	$11, OFF_SCREENHEIGHT($s0)
-	sltu	$at, $9, $11
+	bne	$14, $zero, .Lp1_por_slow
+	andi	$15, $13, 0x0F		/* c = COLOR & 0x0F */
+	beq	$15, $zero, .Lplot_done
+	andi	$9, $9, 0xFF		/* y */
+	sltu	$at, $9, $11		/* y < vScreenHeight? (0-cycle stall) */
 	beq	$at, $zero, .Lplot_done
-	andi	$8, $8, 0xFF
+	srl	$10, $9, 3		/* y >> 3 */
 .Lp1_addr:
 	/* Interleave Y-table, X-table, and 4-plane LUT loads for R5900 dual-issue */
-	srl	$10, $9, 3
-	srl	$14, $8, 3
+	srl	$14, $8, 3		/* x >> 3 */
 	sll	$10, $10, 2
 	sll	$14, $14, 2
+	sll	$25, $15, 2		/* c * 4 */
 	addu	$10, $s0, $10
 	addu	$14, $s0, $14
 	lw	$11, OFF_APVSCREEN($10)
-	lw	$12, OFF_X($14)
-	lui	$24, %hi(.Lgsu_plot_pmask4)
-	addiu	$24, $24, %lo(.Lgsu_plot_pmask4)
-	andi	$25, $13, 0x0F
-	sll	$25, $25, 2
 	addu	$25, $24, $25
+	lw	$12, OFF_X($14)
 	andi	$9, $9, 7
-	sll	$9, $9, 1
-	addu	$11, $11, $12
 	lw	$25, 0($25)
-	addu	$11, $11, $9		/* a16 */
+	sll	$9, $9, 1
 	andi	$8, $8, 7
 	ori	$14, $zero, 0x8080
-	lhu	$10, 0($11)
-	lhu	$12, 16($11)
+	addu	$11, $11, $12
 	srlv	$14, $14, $8		/* m (upper 16 bits = 0) */
+	addu	$11, $11, $9		/* a16 */
 	nor	$15, $14, $zero		/* ~m */
+	lhu	$10, 0($11)
 	srl	$24, $25, 16		/* planes 2-3 */
+	lhu	$12, 16($11)
 	and	$25, $25, $14		/* planes 0-1 & m */
 	and	$24, $24, $14		/* planes 2-3 & m */
 	and	$10, $10, $15
@@ -432,25 +430,26 @@ ps2_gsu_plot_mode1:
 	sh	$12, 16($11)
 
 .Lp1_por_slow:
-	andi	$8, $8, 0xFF
 	andi	$9, $9, 0xFF
-	lw	$11, OFF_SCREENHEIGHT($s0)
 	sltu	$at, $9, $11
 	beq	$at, $zero, .Lplot_done
 	andi	$14, $12, 1
 	bne	$14, $zero, .Lp1_col
-	andi	$14, $13, 0x0F
-	beq	$14, $zero, .Lplot_done
+	andi	$15, $13, 0x0F
+	beq	$15, $zero, .Lplot_done
 	nop
 .Lp1_col:
 	andi	$14, $12, 2
-	beq	$14, $zero, .Lp1_addr
-	xor	$15, $8, $9
-	andi	$15, $15, 1
-	beq	$15, $zero, .Lp1_addr
+	beq	$14, $zero, .Lp1_go
+	xor	$14, $8, $9
+	andi	$14, $14, 1
+	beq	$14, $zero, .Lp1_go
 	nop
-	b	.Lp1_addr
 	srl	$13, $13, 4
+.Lp1_go:
+	andi	$15, $13, 0x0F
+	b	.Lp1_addr
+	srl	$10, $9, 3
 
 /* Mode 3 (8bpp, 256 colors) */
 	.globl ps2_gsu_plot_mode3

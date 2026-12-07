@@ -37,6 +37,7 @@
 #include "cpuexec.h"
 #include "apu.h"
 #include "ppu.h"
+#include "../dma.h"
 
 #include "ps2_idle.h"
 
@@ -582,6 +583,25 @@ static bool shadow_verify(void)
  * HDMA start with HDMA to do, HDMA init on line 0.
  * Follows S9xReschedule and S9xDoHEventProcessing (cpuexec.cpp).
  * *end: the cycle count when the pass has ended. */
+/* True when every active HDMA channel is a forward write strictly within
+ * PPU registers $2100..$2133 (no reverse transfer into WRAM, no APU $2140..$2143,
+ * no WRAM port $2180). Such HDMA cannot modify CPU regs, WRAM, APU, or IRQs. */
+static inline bool hdma_is_pure_ppu(void)
+{
+	uint32 m = PPU.HDMA;
+	for (int d = 0; m; m >>= 1, d++)
+	{
+		if (!(m & 1u))
+			continue;
+		if (DMA[d].ReverseTransfer)
+			return false;
+		uint32 max_off = (DMA[d].TransferMode == 4) ? 3u : ((DMA[d].TransferMode & 1) ? 1u : 0u);
+		if ((uint32)DMA[d].BAddress + max_off > 0x33u)
+			return false;
+	}
+	return true;
+}
+
 static bool crossing_is_inert(int32 c, int32 *end)
 {
 	int32 at = CPU.Cycles + c, next = CPU.NextEvent;
@@ -596,7 +616,10 @@ static bool crossing_is_inert(int32 c, int32 *end)
 			break;
 		case HC_HDMA_START_EVENT:
 			if (PPU.HDMA && CPU.V_Counter <= PPU.ScreenHeight)
-				return false;
+			{
+				if (SHADOW || !hdma_is_pure_ppu())
+					return false;
+			}
 			which = HC_HCOUNTER_MAX_EVENT;
 			next = Timings.H_Max;
 			break;
@@ -683,6 +706,7 @@ void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 				ps2_idle_plain_skips++;
 				CPU.Cycles += k * c;
 				ps2_idle_skipped_cycles += (uint32)(k * c);
+				OpenBus = known.s.open_bus;
 			}
 
 			/* The next pass meets the event. H-events come ten to a
@@ -702,8 +726,14 @@ void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 			ps2_idle_crossings++;
 			ps2_idle_skipped_cycles += (uint32)c;
 			CPU.Cycles += c;
+			OpenBus = known.s.open_bus;
+			int32 v_before = CPU.V_Counter;
 			while (CPU.Cycles >= CPU.NextEvent)
 				S9xDoHEventProcessing();
+			if (CPU.V_Counter != v_before || CPU.NMIPending || CPU.IRQLine || CPU.IRQExternal ||
+			    CPU.WaitingForInterrupt || Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG) ||
+			    (Settings.SuperFX && (Memory.FillRAM[0x3031] & 0x80)))
+				break;
 		}
 		/* (not a pass the proof below may measure from) */
 		S9xIdleLoopLive = 0;
