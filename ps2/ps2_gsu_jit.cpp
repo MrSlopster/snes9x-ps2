@@ -119,6 +119,9 @@ struct GsuJitEntry
 };
 static_assert(sizeof(GsuJitEntry) == 16, "GsuJitEntry size");
 
+#define GSU_L0_SIZE     64
+#define GSU_L0_MASK     (GSU_L0_SIZE - 1)
+static GsuJitEntry gsu_l0[GSU_L0_SIZE] __attribute__((aligned(64)));
 static GsuJitEntry (*gsu_sets)[GSU_WAYS] = NULL;
 static uint32_t *gsu_code = NULL;
 static uint32_t gsu_used = 0;
@@ -161,7 +164,7 @@ static const GsuJitEntry *gsu_insert(uint32_t tag, void *code, uint32_t meta)
 	return &s[0];
 }
 
-static bool gsu_ensure_alloc(void)
+static __attribute__((noinline, cold)) bool gsu_ensure_alloc(void)
 {
 	if (gsu_ready)
 		return true;
@@ -172,6 +175,7 @@ static bool gsu_ensure_alloc(void)
 	if (!gsu_sets || !gsu_code)
 		return false;
 	memset(gsu_sets, 0, GSU_SETS * sizeof(*gsu_sets));
+	memset(gsu_l0, 0, sizeof(gsu_l0));
 	gsu_used = 0;
 	gsu_ready = true;
 	return true;
@@ -180,6 +184,7 @@ static bool gsu_ensure_alloc(void)
 void ps2_gsu_jit_reset(void)
 {
 	ps2_gsu_clean_key = 0xFFFFFFFFu;
+	memset(gsu_l0, 0, sizeof(gsu_l0));
 	if (!gsu_ready)
 		return;
 	memset(gsu_sets, 0, GSU_SETS * sizeof(*gsu_sets));
@@ -1205,7 +1210,7 @@ struct GsuCompileCtx
 	}
 };
 
-static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint16_t start_pc)
+static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint16_t start_pc)
 {
 	if (start_pc >= 0xFFE8u)
 		return gsu_insert(tag, GSU_REJECT, 0);
@@ -1992,8 +1997,37 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 			}
 			if (n == 15 && alt != 2)
 			{
-				/* LM R15: indirect jump, stop before it */
-				restore_clean();
+				/* LM R15, (imm16): indirect jump/return from RAM with delay slot! */
+				uint8_t ds_op = c.prg[(uint16_t)(c.pc + 3u)];
+				c.touch_pc((uint16_t)(c.pc + 3u));
+				c.add_cyc((int32_t)(c.f_cost * 3u + (c.cost_mem << 1)));
+				c.e.li16(R_T0, imm16);
+				c.e.sw(R_T0, (int)offsetof(FxRegs_s, vLastRamAdr), R_S0);
+				c.e.addu(R_T2, R_S5, R_T0);
+				c.e.lbu(R_A0, 0, R_T2);
+				c.e.li16(R_T0, imm16 ^ 1u);
+				c.e.addu(R_T2, R_S5, R_T0);
+				c.e.lbu(R_T2, 0, R_T2);
+				c.e.sll(R_T2, R_T2, 8);
+				c.e.or_(R_A0, R_A0, R_T2);
+				if (gsu_is_safe_delay_slot(ds_op))
+				{
+					int32_t tcyc = c.total_cyc + (int32_t)c.f_cost + c.ds_extra_cycles(ds_op);
+					if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+					int32_t bcyc = c.pending_cyc;
+					c.pending_cyc = 0;
+					c.emit_checked_ds_chain(false, 0, ds_op, bcyc);
+				}
+				else
+				{
+					c.flush_cyc();
+					c.e.sw(R_A0, 15 * 4, R_S0);
+					c.e.li16(R_T1, ds_op);
+					c.e.j((const void *)ps2_gsu_jit_exit_raw);
+					c.e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+				}
+				insns++;
+				ended = true;
 				break;
 			}
 			c.touch_pc((uint16_t)(c.pc + 3u));
@@ -2045,7 +2079,7 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 		                     (op >= 0xd0 && op <= 0xdf) || (op >= 0xe0 && op <= 0xee));
 		if (writes_dreg && dreg == 15)
 		{
-			if ((op >= 0x40 && op <= 0x4b) || op == 0xef)
+			if ((op >= 0x40 && op <= 0x4b) || (op >= 0x50 && op <= 0x5f) || op == 0xef)
 			{
 				uint8_t ds_op = c.prg[(uint16_t)(c.pc + 1u)];
 				c.touch_pc((uint16_t)(c.pc + 1u));
@@ -2070,6 +2104,30 @@ static const GsuJitEntry *gsu_compile_block(uint32_t tag, uint32_t tag_hi, uint1
 						c.e.or_(R_A0, R_A0, R_T2);
 						c.add_cyc((int32_t)(c.f_cost + (c.cost_mem << 1)));
 					}
+				}
+				else if (op >= 0x50 && op <= 0x5f)
+				{
+					/* TO R15; ADD/ADC Rn/#n: Star Fox jump table / relative jump! */
+					c.load_reg(R_T0, sreg, cur_r15);
+					if (alt & 2)
+						c.e.li16(R_T1, n);
+					else
+						c.load_reg(R_T1, n, cur_r15);
+					c.e.andi(R_T0, R_T0, 0xFFFF);
+					if (!(alt & 2))
+						c.e.andi(R_T1, R_T1, 0xFFFF);
+					c.e.addu(R_S3, R_T0, R_T1);
+					if (alt & 1)
+						c.e.addu(R_S3, R_S3, R_S4);
+					c.e.srl(R_S4, R_S3, 16);
+					c.e.xor_(R_T2, R_T0, R_T1);
+					c.e.nor(R_T2, R_T2, R_ZERO);
+					c.e.xor_(R_T3, R_T1, R_S3);
+					c.e.and_(R_S7, R_T2, R_T3);
+					c.e.andi(R_S7, R_S7, 0x8000);
+					c.e.move(R_S2, R_S3);
+					c.e.andi(R_A0, R_S3, 0xFFFF);
+					c.add_cyc((int32_t)c.f_cost);
 				}
 				else
 				{
@@ -2389,7 +2447,7 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	*out_clean = 1;
 	if (__builtin_expect(!gsu_ready && !gsu_ensure_alloc(), 0))
 		return cycles;
-	if (cycles >= budget)
+	if (cycles >= budget || budget - cycles <= GSU.vCostCache)
 		return cycles;
 
 	uint32_t bank = GSU.vPrgBankReg & 0x7Fu;
@@ -2418,12 +2476,18 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	                  ((GSU.vMode & 3u) << 25) | (ms0 << 24) | (cs << 23) | (bank << 16);
 	uint32_t tag = tag_hi | start_pc;
 
-	const GsuJitEntry *ent = gsu_lookup(tag);
-	if (!ent)
+	uint32_t l0_idx = (tag ^ (tag >> 6) ^ (tag >> 12)) & GSU_L0_MASK;
+	const GsuJitEntry *ent = &gsu_l0[l0_idx];
+	if (__builtin_expect(ent->tag != tag, 0))
 	{
-		ent = gsu_compile_block(tag, tag_hi, start_pc);
+		ent = gsu_lookup(tag);
 		if (!ent)
-			return cycles;
+		{
+			ent = gsu_compile_block(tag, tag_hi, start_pc);
+			if (!ent)
+				return cycles;
+		}
+		gsu_l0[l0_idx] = *ent;
 	}
 	if (ent->code == GSU_REJECT)
 		return cycles;

@@ -19,9 +19,59 @@ static uint32 FxEmulate (uint32);
 static void FxCacheWriteAccess (uint16);
 static void FxFlushCache (void);
 
+#ifdef _EE
+/* PS2 port: keep GSU internal registers live across consecutive scanlines
+ * while the GSU is running (FLG_G set) and the 65816 only polls $3030/$3031.
+ * Any CPU write to $3000-$32FF, any CPU read outside $3030/$3031, STOP, or
+ * save-state freeze flushes back to Memory.FillRAM identically to upstream. */
+static bool fx_regs_in_gsu = false;
+
+void S9xSuperFXFlushRegs (void)
+{
+	if (fx_regs_in_gsu)
+	{
+		fx_writeRegisterSpace();
+		fx_regs_in_gsu = false;
+	}
+}
+
+void S9xSuperFXInvalidateRegs (void)
+{
+	fx_regs_in_gsu = false;
+}
+
+static inline void fx_sync_sfr (void)
+{
+	if (USEX16(GSU.vZero) == 0)
+		SF(Z);
+	else
+		CF(Z);
+
+	if (GSU.vSign & 0x8000)
+		SF(S);
+	else
+		CF(S);
+
+	if (GSU.vOverflow >= 0x8000 || GSU.vOverflow < -0x8000)
+		SF(OV);
+	else
+		CF(OV);
+
+	if (GSU.vCarry)
+		SF(CY);
+	else
+		CF(CY);
+
+	WRITE_WORD(&GSU.pvRegisters[GSU_SFR], GSU.vStatusReg);
+}
+#endif
+
 
 void S9xInitSuperFX (void)
 {
+#ifdef _EE
+	fx_regs_in_gsu = false;
+#endif
 	memset((uint8 *) &GSU, 0, sizeof(struct FxRegs_s));
 }
 
@@ -44,6 +94,10 @@ void S9xResetSuperFX (void)
 
 void S9xSetSuperFX (uint8 byte, uint16 address)
 {
+#ifdef _EE
+	if (fx_regs_in_gsu)
+		S9xSuperFXFlushRegs();
+#endif
 	switch (address)
 	{
 		case 0x3030:
@@ -133,6 +187,10 @@ void S9xSetSuperFX (uint8 byte, uint16 address)
 
 uint8 S9xGetSuperFX (uint16 address)
 {
+#ifdef _EE
+	if (fx_regs_in_gsu && address != 0x3030 && address != 0x3031)
+		S9xSuperFXFlushRegs();
+#endif
 	uint8	byte;
 
 	byte = Memory.FillRAM[address];
@@ -141,6 +199,10 @@ uint8 S9xGetSuperFX (uint16 address)
 	{
 		CPU.IRQExternal = FALSE;
 		Memory.FillRAM[0x3031] = byte & 0x7f;
+#ifdef _EE
+		if (fx_regs_in_gsu)
+			GSU.vStatusReg &= ~FLG_IRQ;
+#endif
 	}
 
 	return (byte);
@@ -166,11 +228,24 @@ void S9xSuperFXExec (void)
 			GSU.vCostMult  = ms0 ? 1 : 2;
 
 			uint32	budget = (uint32) (Timings.H_Max > 0 ? Timings.H_Max : 1364);
+#ifdef _EE
+			if (Settings.SuperFXClockMultiplier != 100)
+				budget = budget * Settings.SuperFXClockMultiplier / 100;
+			FxEmulate(budget);
+#else
 			FxEmulate(budget * Settings.SuperFXClockMultiplier / 100);
+#endif
 		}
         else
         {
+#ifdef _EE
+			uint32	budget = cs ? (SuperFX.speedPerLine * 5 / 2) : SuperFX.speedPerLine;
+			if (Settings.SuperFXClockMultiplier != 100)
+				budget = budget * Settings.SuperFXClockMultiplier / 100;
+			FxEmulate(budget);
+#else
             FxEmulate((cs ? (SuperFX.speedPerLine * 5 / 2) : SuperFX.speedPerLine) * Settings.SuperFXClockMultiplier / 100);
+#endif
         }
 
 		uint16 GSUStatus = Memory.FillRAM[0x3000 + GSU_SFR] | (Memory.FillRAM[0x3000 + GSU_SFR + 1] << 8);
@@ -282,6 +357,9 @@ static void FxReset (struct FxInfo_s *psFxInfo)
     GSU.vCostMult = 2;
     GSU.bCycleMode = Settings.DisableGSUCycleMode ? 0 : 1;
 
+#ifdef _EE
+	fx_regs_in_gsu = false;
+#endif
 	fx_readRegisterSpace();
 }
 
@@ -429,13 +507,28 @@ static uint32 FxEmulate (uint32 nInstructions)
 	uint32	vCount;
 
 	// Read registers and initialize GSU session
+#ifdef _EE
+	if (!fx_regs_in_gsu)
+	{
+		fx_readRegisterSpace();
+		fx_regs_in_gsu = true;
+	}
+	else
+	{
+		GSU.vErrorCode = 0;
+	}
+#else
 	fx_readRegisterSpace();
+#endif
 
 	// Check if the start address is valid
 	if (!fx_checkStartAddress())
 	{
 		CF(G);
 		fx_writeRegisterSpace();
+#ifdef _EE
+		fx_regs_in_gsu = false;
+#endif
 		/*
 		GSU.vIllegalAddress = (GSU.vPrgBankReg << 24) | R15;
 		return (FX_ERROR_ILLEGAL_ADDRESS);
@@ -455,7 +548,19 @@ static uint32 FxEmulate (uint32 nInstructions)
 	vCount = fx_run(nInstructions);
 
 	// Store GSU registers
+#ifdef _EE
+	if (GSU.vStatusReg & FLG_G)
+	{
+		fx_sync_sfr();
+	}
+	else
+	{
+		fx_writeRegisterSpace();
+		fx_regs_in_gsu = false;
+	}
+#else
 	fx_writeRegisterSpace();
+#endif
 
 	// Check for error code
 	if (GSU.vErrorCode)

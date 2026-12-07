@@ -62,11 +62,13 @@ static bool direct(uint32 address)
 	return Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT] >= (uint8 *)CMemory::MAP_LAST;
 }
 
-/* SuperFX $3000-$32ff: pure read of Memory.FillRAM[address & 0xffff].
- * $3031 clears IRQExternal and bit 7 of FillRAM[0x3031], so it is also a
- * pure read whenever both are already clear (e.g. Yoshi's Island 16-bit
- * BIT $3030 ; BNE -5 wait loop). GSU only runs at HC_HCOUNTER_MAX_EVENT
- * (where skips stop) or on CPU writes. */
+/* SuperFX $3030-$3031 (GSU_SFR): pure read of Memory.FillRAM kept live by
+ * fx_sync_sfr() while the GSU runs. $3031 clears IRQExternal and bit 7 of
+ * FillRAM[0x3031], so it is also a pure read whenever both are already clear
+ * (e.g. Yoshi's Island 16-bit BIT $3030 ; BNE -5 wait loop). GSU only runs at
+ * HC_HCOUNTER_MAX_EVENT (where skips stop) or on CPU writes. Other $3000-$32ff
+ * reads flush lazy GSU registers in S9xGetSuperFX(), so keep them out of idle
+ * skips. */
 static bool sfx_pure_reg(uint32 address)
 {
 	if (!Settings.SuperFX)
@@ -74,9 +76,11 @@ static bool sfx_pure_reg(uint32 address)
 	if (Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT] != (uint8 *)CMemory::MAP_PPU)
 		return false;
 	uint16 r = (uint16)(address & 0xffff);
+	if (r == 0x3030)
+		return true;
 	if (r == 0x3031)
 		return !CPU.IRQExternal && !(Memory.FillRAM[0x3031] & 0x80);
-	return r >= 0x3000 && r <= 0x32ff;
+	return false;
 }
 
 static bool pure_byte(uint32 address)
@@ -365,6 +369,7 @@ struct KnownLoop
 	uint8 nbytes;
 	const uint8 *byte_ptr[12];
 	uint8 byte_val[12];
+	uint8 byte_mask[12];
 };
 static KnownLoop known __attribute__((aligned(64)));
 
@@ -406,6 +411,7 @@ static __attribute__((noinline, cold)) void remember_loop(uint16 target, uint16 
 	for (unsigned pos = 0; pos < len - 2;)
 	{
 		uint8 op = code[pos];
+		uint8 oplen = ICPU.S9xOpLengths[op];
 		uint32 a0, a1;
 		switch (body_mode(op))
 		{
@@ -423,7 +429,7 @@ static __attribute__((noinline, cold)) void remember_loop(uint16 target, uint16 
 			break;
 		case IMM:
 		case IMPL:
-			pos += ICPU.S9xOpLengths[op];
+			pos += oplen;
 			continue;
 		default:
 			return;
@@ -431,12 +437,27 @@ static __attribute__((noinline, cold)) void remember_loop(uint16 target, uint16 
 		const uint8 *p0 = pure_ptr(a0);
 		if (!p0)
 			return;
-		if (op_is_8bit(op))
+		/* If LDA <mem> is immediately followed by AND #imm before the branch,
+		 * A, Z, N, and OpenBus after AND depend strictly on (*p & imm) — bits
+		 * outside imm cannot affect any register, flag, or cycle count (e.g.
+		 * Star Fox's LDA $3030 ; AND #$20 ; BNE -7 polling GSU_SFR while GSU
+		 * changes the Z/S/OV/CY bits every scanline). */
+		uint8 m0 = 0xff, m1 = 0xff;
+		bool b8 = op_is_8bit(op);
+		bool is_lda = (op == 0xA5 || op == 0xAD || op == 0xAF);
+		if (is_lda && pos + oplen + (b8 ? 2u : 3u) <= len - 2 && code[pos + oplen] == 0x29)
+		{
+			m0 = code[pos + oplen + 1];
+			if (!b8)
+				m1 = code[pos + oplen + 2];
+		}
+		if (b8)
 		{
 			if (n + 1 > sizeof(known.byte_val))
 				return;
 			known.byte_ptr[n] = p0;
-			known.byte_val[n++] = *p0;
+			known.byte_val[n] = *p0 & m0;
+			known.byte_mask[n++] = m0;
 		}
 		else
 		{
@@ -444,11 +465,13 @@ static __attribute__((noinline, cold)) void remember_loop(uint16 target, uint16 
 			if (!p1 || n + 2 > sizeof(known.byte_val))
 				return;
 			known.byte_ptr[n] = p0;
-			known.byte_val[n++] = *p0;
+			known.byte_val[n] = *p0 & m0;
+			known.byte_mask[n++] = m0;
 			known.byte_ptr[n] = p1;
-			known.byte_val[n++] = *p1;
+			known.byte_val[n] = *p1 & m1;
+			known.byte_mask[n++] = m1;
 		}
-		pos += ICPU.S9xOpLengths[op];
+		pos += oplen;
 	}
 
 	known.s = state;
@@ -482,7 +505,7 @@ static inline bool at_known_loop(void)
 	 * stands: see S9xIdleLoopReset and remember_loop. Looking each one up
 	 * again here, 800 times a frame, cost 5% of the 65816's time.) */
 	for (unsigned i = 0; i < known.nbytes; i++)
-		if (*known.byte_ptr[i] != known.byte_val[i])
+		if (((*known.byte_ptr[i] ^ known.byte_val[i]) & known.byte_mask[i]) != 0)
 			return false;
 	return known.in_rom || eq_bytes(known.code_ptr, known.code, known.code_len);
 }

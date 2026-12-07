@@ -257,7 +257,12 @@ static inline int S9xAPUGetClockRemainder(int32 cpucycles)
 #ifdef _EE
 static inline uint32 S9xAPUDivDen(uint32 x, uint32 *out_rem)
 {
+#ifdef _MIPS_ARCH_R5900
+    uint32 q;
+    __asm__("multu %1, %2\n\tmfhi %0" : "=r"(q) : "r"(x), "r"(spc::ee_recip_den) : "lo", "hi");
+#else
     uint32 q = (uint32)(((uint64)x * spc::ee_recip_den) >> 32);
+#endif
     uint32 r = x - q * spc::ratio_denominator;
     if (r >= spc::ratio_denominator)
     {
@@ -269,18 +274,26 @@ static inline uint32 S9xAPUDivDen(uint32 x, uint32 *out_rem)
     return q;
 }
 
-static inline int S9xAPUAdvanceClock(int32 cpucycles)
+static __attribute__((noinline, cold)) int S9xAPUAdvanceClockSlow(int32 cpucycles)
 {
     int32 delta = cpucycles - spc::reference_time;
-    if (__builtin_expect(delta >= 0, 1))
+    if (delta >= 0)
     {
         uint64 x64 = (uint64)spc::ratio_numerator * (uint32)delta + spc::remainder;
-        if (__builtin_expect(x64 <= 0xFFFFFFFFULL, 1))
+        if (x64 <= 0xFFFFFFFFULL)
             return (int)S9xAPUDivDen((uint32)x64, &spc::remainder);
     }
     int cycles = S9xAPUGetClock(cpucycles);
     spc::remainder = S9xAPUGetClockRemainder(cpucycles);
     return cycles;
+}
+
+static inline int S9xAPUAdvanceClock(int32 cpucycles)
+{
+    int32 delta = cpucycles - spc::reference_time;
+    if (__builtin_expect((uint32)delta < 32768u && spc::ratio_numerator <= 65535u && spc::remainder < 0x70000000u, 1))
+        return (int)S9xAPUDivDen(spc::ratio_numerator * (uint32)delta + spc::remainder, &spc::remainder);
+    return S9xAPUAdvanceClockSlow(cpucycles);
 }
 #endif
 

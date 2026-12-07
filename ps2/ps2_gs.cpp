@@ -192,7 +192,7 @@ static __attribute__((noinline)) void clut_256(int cbp, const uint16 *colours)
 	memcpy(image(cbp, 1, GS_PSM_16, 0, 0, 16, 16, 512), tmp, 512);
 }
 
-static void clut_update(void)
+static __attribute__((noinline)) void clut_update(void)
 {
 	const uint16 *c = IPPU.ScreenColors;
 	bool any = false;
@@ -559,7 +559,7 @@ static void m7_upload_cell(unsigned cell)
 #endif
 }
 
-static void m7_update(void)
+static __attribute__((noinline)) void m7_update(void)
 {
 	if (m7_valid && !S9xGSMode7AnyDirty)
 		return;
@@ -3150,7 +3150,7 @@ static const char *unsupported(void)
 
 /* Stretch previously rendered 256-wide GS scanlines 0..upto_y-1 in
  * vram->target across 0..511 when a frame switches to hi-res mid-frame. */
-static void stretch_target_to_512(int upto_y)
+static __attribute__((noinline)) void stretch_target_to_512(int upto_y)
 {
 	if (upto_y <= 0)
 		return;

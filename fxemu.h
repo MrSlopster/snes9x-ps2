@@ -39,5 +39,9 @@ uint8 S9xGetSuperFX (uint16);
 void fx_flushCache (void);
 void fx_computeScreenPointers (void);
 uint32 fx_run (uint32);
+#ifdef _EE
+void S9xSuperFXFlushRegs (void);
+void S9xSuperFXInvalidateRegs (void);
+#endif
 
 #endif

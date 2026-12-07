@@ -1198,6 +1198,10 @@ void S9xFreezeToStream (STREAM stream)
 
 	FreezeBlock (stream, "SRA", Memory.SRAM, Memory.SRAM_SIZE);
 
+#ifdef _EE
+	if (Settings.SuperFX)
+		S9xSuperFXFlushRegs();
+#endif
 	FreezeBlock (stream, "FIL", Memory.FillRAM, 0x8000);
 
 	S9xAPUSaveState(soundsnapshot);
@@ -1637,6 +1641,9 @@ int S9xUnfreezeFromStream (STREAM stream)
 		{
 			GSU.avRegAddr = (uint8 *) &GSU.avReg;
 			UnfreezeStructFromCopy(&GSU, SnapFX, COUNT(SnapFX), local_superfx, version);
+#ifdef _EE
+			S9xSuperFXInvalidateRegs();
+#endif
 		}
 
 		if (local_sa1)

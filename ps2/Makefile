@@ -54,7 +54,7 @@ EE_OBJS = \
 	apu.o bapu-dsp-sdsp.o bapu-smp-smp.o bapu-smp-smp_state.o \
 	bsx.o c4.o c4emu.o cheats.o cheats2.o clip.o conffile.o \
 	controls.o cpu.o cpuops.o crosshairs.o dma.o \
-	dsp.o dsp1.o dsp2.o dsp3.o dsp4.o fxinst.o fxemu.o \
+	dsp.o dsp4.o dsp1.o dsp2.o dsp3.o fxinst.o fxemu.o \
 	gfx.o globals.o memmap.o msu1.o movie.o obc1.o ppu.o \
 	stream.o sa1.o sa1cpu.o screenshot.o sdd1.o sdd1emu.o \
 	seta.o seta010.o seta011.o seta018.o snapshot.o snes9x.o \
