@@ -111,6 +111,39 @@ uint8 SMP::ee_read_slow(uint16 addr) {
   return apuram[addr];
 }
 
+uint8 SMP::ee_read_slow_tick(uint16 addr, unsigned cyc) {
+  tick(cyc);
+  if((addr & 0xfff0) == 0x00f0) return mmio_read(addr);
+  if(addr >= 0xffc0 && status.iplrom_enable) return iplrom[addr & 0x3f];
+  return apuram[addr];
+}
+
+void SMP::ee_write_slow_tick(uint16 addr, uint8 data, unsigned cyc) {
+  tick(cyc);
+  mmio_write(addr, data);
+}
+
+void SMP::ee_idle_check_tick(int displacement, unsigned cyc) {
+  tick(cyc);
+  ee_idle_check(displacement);
+}
+
+#ifdef _MIPS_ARCH_R5900
+void SMP::ee_enter_jit() {
+  bool try_jit = (ps2_smp_jit_enabled != 0);
+  while(clock < 0) {
+    if(try_jit && opcode_cycle == 0 && clock < -16) {
+      if(ps2_smp_jit_exec()) {
+        if(clock >= 0) return;
+        continue;
+      }
+      try_jit = false;
+    }
+    op_step();
+  }
+}
+#endif
+
 #undef op_readpc
 #undef op_readdp
 #undef op_writedp
@@ -126,15 +159,10 @@ void SMP::ee_enter() {
     } while(opcode_cycle != 0);
   }
 #ifdef _MIPS_ARCH_R5900
-  bool try_jit = (ps2_smp_jit_enabled != 0);
-  if(try_jit) {
-    if(ps2_smp_jit_exec()) {
-      if(clock >= 0) return;
-    } else {
-      try_jit = false;
-    }
+  if(__builtin_expect(ps2_smp_jit_enabled != 0 || ps2_smp_jit_stat_blocks != 0, 0)) {
+    ee_enter_jit();
+    return;
   }
-  bool has_smp_jit = (ps2_smp_jit_stat_blocks != 0);
 #endif
 
   if(clock >= -6) {
@@ -146,39 +174,40 @@ void SMP::ee_enter() {
 
   uint8 * __restrict__ const ram = apuram;
   unsigned cyc = 0;  /* cycles run, not yet given to tick() */
+  int budget = -6 - clock;
+  uint32 hi_lim = status.iplrom_enable ? 0xffc0u : 0x10000u;
 
   /* Plain RAM: everything but $00f0-$00ff (I/O) and $ffc0- (IPL ROM, when
    * enabled). Direct-page ($0000-$01ff) cannot reach $ffc0, saving a test. */
   auto rd8 = [&](uint16 addr) __attribute__((always_inline)) -> uint8 {
     cyc++;
-    if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10 || addr >= 0xffc0, 0)) {
-      tick(cyc);
+    if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10 || (unsigned)addr >= hi_lim, 0)) {
+      uint8 v = ee_read_slow_tick(addr, cyc);
       cyc = 0;
-      return ee_read_slow(addr);
+      budget = -6 - clock;
+      return v;
     }
     return ram[addr];
   };
   auto rd_dp = [&](uint16 addr) __attribute__((always_inline)) -> uint8 {
     cyc++;
     if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10, 0)) {
-      tick(cyc);
+      uint8 v = ee_read_slow_tick(addr, cyc);
       cyc = 0;
-      return mmio_read(addr);
+      budget = -6 - clock;
+      return v;
     }
     return ram[addr];
   };
   auto wr8 = [&](uint16 addr, uint8 data) __attribute__((always_inline)) {
     cyc++;
     if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10, 0)) {
-      tick(cyc);
+      ee_write_slow_tick(addr, data, cyc);
       cyc = 0;
-      mmio_write(addr, data);
+      budget = -6 - clock;
+      hi_lim = status.iplrom_enable ? 0xffc0u : 0x10000u;
     }
     ram[addr] = data;  //all writes go to RAM, even MMIO writes
-#ifdef _MIPS_ARCH_R5900
-    if(__builtin_expect(has_smp_jit, 0))
-      S9xSmpJitCheckWrite(addr);
-#endif
   };
   auto rdstack = [&]() __attribute__((always_inline)) -> uint8 {
     cyc++;
@@ -195,7 +224,7 @@ void SMP::ee_enter() {
   } io = { cyc };
 
   uint16 l_rd = rd, l_wr = wr, l_dp = dp, l_bit = bit;
-  unsigned l_op = opcode_number;
+  uint8 l_op = (uint8)opcode_number;
 
   #define op_readpc() rd8(regs.pc++)
   #define op_readdp(addr) rd_dp((regs.p.p << 8) + ((addr) & 0xff))
@@ -205,7 +234,7 @@ void SMP::ee_enter() {
   #define op_readstack() rdstack()
   #define op_writestack(data) wrstack(data)
   #define op_io io
-  #define ee_idle_check(d) do { tick(cyc); cyc = 0; (ee_idle_check)(d); } while(0)
+  #define ee_idle_check(d) do { ee_idle_check_tick((d), cyc); cyc = 0; budget = -6 - clock; } while(0)
   #define rd l_rd
   #define wr l_wr
   #define dp l_dp
@@ -231,25 +260,7 @@ void SMP::ee_enter() {
       #include "core/oppseudo_read.cpp"
       #include "core/oppseudo_rmw.cpp"
     }
-#ifdef _MIPS_ARCH_R5900
-    if(__builtin_expect(try_jit, 0) && (int)(clock + cyc) < -16) {
-      rd = l_rd; wr = l_wr; dp = l_dp; bit = l_bit;
-      opcode_number = l_op;
-      tick(cyc);
-      cyc = 0;
-      if(ps2_smp_jit_exec()) {
-        has_smp_jit = (ps2_smp_jit_stat_blocks != 0);
-        l_rd = rd; l_wr = wr; l_dp = dp; l_bit = bit;
-        l_op = opcode_number;
-        if(clock >= -6 || opcode_cycle != 0)
-          break;
-      } else {
-        has_smp_jit = (ps2_smp_jit_stat_blocks != 0);
-        try_jit = false;
-      }
-    }
-#endif
-  } while((int)(clock + cyc) < -6);
+  } while((int)cyc < budget);
 
   #undef EE_SMP_FLAT_OPS
   #undef rd

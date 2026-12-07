@@ -106,6 +106,7 @@ static bool vu1_ready = false;
 /* Cached GS drawing state across consecutive tile sprites so unchanged
  * TEX0 / RGBAQ / PRIM registers are omitted (no redundant CLUT reloads). */
 static u64 stream_tex0 = ~0ull, stream_rgbaq = ~0ull;
+static u64 vu1_tile_tex0 = ~0ull, vu1_tile_rgbaq = ~0ull;
 static bool stream_prim_sprite = false;
 static bool stream_prim_flat = false;
 
@@ -177,6 +178,8 @@ static inline void stream_invalidate_state(void)
 {
 	stream_tex0 = ~0ull;
 	stream_rgbaq = ~0ull;
+	vu1_tile_tex0 = ~0ull;
+	vu1_tile_rgbaq = ~0ull;
 	stream_prim_sprite = false;
 	stream_prim_flat = false;
 }
@@ -190,6 +193,8 @@ static void stream_begin(void)
 	direct_had_flush = false;
 	vu1_tag = NULL;
 	vu1_count = 0;
+	vu1_tile_tex0 = ~0ull;
+	vu1_tile_rgbaq = ~0ull;
 }
 
 static inline void reglist_close(void)
@@ -213,6 +218,8 @@ static inline void vu1_close(void)
 		vu1_tag = NULL;
 		vu1_count = 0;
 		vu1_dirty = true;
+		vu1_tile_tex0 = ~0ull;
+		vu1_tile_rgbaq = ~0ull;
 	}
 }
 
@@ -1321,19 +1328,20 @@ static __attribute__((noinline)) void tile_emit_setup(u64 tex0, u64 rgbaq)
 	}
 	if (!vu1_tag || vu1_prog != VU1_PC_TILES)
 		vu1_open();
+	vu1_tile_tex0 = tex0;
+	vu1_tile_rgbaq = rgbaq;
 }
 
 static inline void tile_emit_vu1(u64 tex0, u64 rgbaq, int u0_p, int v0_p, int x0, int y0,
                                  int du, int dv, int dx, unsigned z)
 {
-	if (__builtin_expect(stream_prim_flat || tex0 != stream_tex0 || rgbaq != stream_rgbaq ||
-			     !stream_prim_sprite || !vu1_tag || vu1_prog != VU1_PC_TILES, 0))
+	if (__builtin_expect(((tex0 ^ vu1_tile_tex0) | (rgbaq ^ vu1_tile_rgbaq)) != 0ull, 0))
 		tile_emit_setup(tex0, rgbaq);
 	u64 lo = (u64)(u16)u0_p | ((u64)(u16)v0_p << 16) | ((u64)(u16)x0 << 32) | ((u64)(u16)y0 << 48);
 	u64 hi = (u64)(u16)du | ((u64)(u16)dv << 16) | ((u64)(u16)dx << 32) | ((u64)(u16)z << 48);
 	sq_pair(sp, lo, hi);
 	sp += 2;
-	if (__builtin_expect(++vu1_count == VU1_BATCH_MAX || sp > send_limit, 0))
+	if (__builtin_expect(++vu1_count == VU1_BATCH_MAX, 0))
 		vu1_close();
 }
 
@@ -2859,7 +2867,7 @@ static inline void m7_strip_vu1(int x0, int x1, int y, unsigned z, int sx0, int 
 	sq_pair(sp + 0, lo0, hi0);
 	sq_pair(sp + 2, lo1, hi1);
 	sp += 4;
-	if (__builtin_expect(++vu1_count == VU1_M7_MAX || sp > send_limit, 0))
+	if (__builtin_expect(++vu1_count == VU1_M7_MAX, 0))
 		vu1_close();
 }
 #endif

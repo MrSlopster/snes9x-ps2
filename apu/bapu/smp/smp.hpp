@@ -139,6 +139,12 @@ public:
    * accesses and one tick() per step (core.cpp). */
   void ee_enter();
   __attribute__((noinline)) uint8 ee_read_slow(uint16 addr);
+  __attribute__((noinline)) uint8 ee_read_slow_tick(uint16 addr, unsigned cyc);
+  __attribute__((noinline)) void ee_write_slow_tick(uint16 addr, uint8 data, unsigned cyc);
+  __attribute__((noinline)) void ee_idle_check_tick(int displacement, unsigned cyc);
+#ifdef _MIPS_ARCH_R5900
+  __attribute__((noinline, cold)) void ee_enter_jit();
+#endif
 #else
   debugvirtual alwaysinline uint8 op_read(uint16 addr);
   debugvirtual alwaysinline void op_write(uint16 addr, uint8 data);
