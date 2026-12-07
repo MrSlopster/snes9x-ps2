@@ -19,7 +19,7 @@
  *   32..104($sp) saved $s0..$s7, $fp, $ra (64-bit)
  */
 
-#define GSU_SET_MASK       0x07FF /* 2048 sets x 4 ways */
+#define GSU_SET_MASK       0x0FFF /* 4096 sets x 4 ways */
 
 #define OFF_R0             0x000
 #define OFF_R1             0x004
@@ -243,8 +243,8 @@ ps2_gsu_jit_chain_nop:
 ps2_gsu_jit_chain:
 	andi	$a0, $a0, 0xFFFF
 	or	$8, $fp, $a0		/* full tag */
-	srl	$9, $8, 9
-	srl	$10, $8, 18
+	srl	$9, $8, 11
+	srl	$10, $8, 20
 	xor	$9, $9, $8
 	xor	$9, $9, $10
 	andi	$9, $9, GSU_SET_MASK

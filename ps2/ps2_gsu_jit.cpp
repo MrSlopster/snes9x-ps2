@@ -102,7 +102,7 @@ static void ps2_gsu_cache_flush(uint32_t new_cbr)
 
 /* ---- Block Cache (512 sets x 4 ways) & 256 KB Code Buffer ----------- */
 
-#define GSU_SETS        2048
+#define GSU_SETS        4096
 #define GSU_SET_MASK    (GSU_SETS - 1)
 #define GSU_WAYS        4
 #define GSU_CODE_WORDS  (1024 * 1024) /* 4 MB */
@@ -119,7 +119,7 @@ struct GsuJitEntry
 };
 static_assert(sizeof(GsuJitEntry) == 16, "GsuJitEntry size");
 
-#define GSU_L0_SIZE     64
+#define GSU_L0_SIZE     256
 #define GSU_L0_MASK     (GSU_L0_SIZE - 1)
 static GsuJitEntry gsu_l0[GSU_L0_SIZE] __attribute__((aligned(64)));
 static GsuJitEntry (*gsu_sets)[GSU_WAYS] = NULL;
@@ -129,7 +129,7 @@ static bool gsu_ready = false;
 
 static inline uint32_t gsu_set_index(uint32_t tag)
 {
-	return (tag ^ (tag >> 9) ^ (tag >> 18)) & GSU_SET_MASK;
+	return (tag ^ (tag >> 11) ^ (tag >> 20)) & GSU_SET_MASK;
 }
 
 static inline const GsuJitEntry *gsu_lookup(uint32_t tag)
@@ -142,7 +142,7 @@ static inline const GsuJitEntry *gsu_lookup(uint32_t tag)
 	return NULL;
 }
 
-static const GsuJitEntry *gsu_insert(uint32_t tag, void *code, uint32_t meta)
+static const GsuJitEntry *gsu_insert(uint32_t tag, void *code, uint32_t meta, uint32_t uncond_lines = 0)
 {
 	GsuJitEntry *s = gsu_sets[gsu_set_index(tag)];
 	for (int i = 0; i < GSU_WAYS; i++)
@@ -152,6 +152,7 @@ static const GsuJitEntry *gsu_insert(uint32_t tag, void *code, uint32_t meta)
 			s[i].tag = tag;
 			s[i].code = code;
 			s[i].meta = meta;
+			s[i].pad = uncond_lines;
 			return &s[i];
 		}
 	}
@@ -161,6 +162,7 @@ static const GsuJitEntry *gsu_insert(uint32_t tag, void *code, uint32_t meta)
 	s[0].tag = tag;
 	s[0].code = code;
 	s[0].meta = meta;
+	s[0].pad = uncond_lines;
 	return &s[0];
 }
 
@@ -445,11 +447,17 @@ struct GsuCompileCtx
 
 	GsuTakenStub stubs[16];
 	int num_stubs;
+	bool crossed_after_branch;
 
 	inline void touch_pc(uint16_t addr)
 	{
 		if (addr < min_pc) min_pc = addr;
-		if (addr > max_pc) max_pc = addr;
+		if (addr > max_pc)
+		{
+			if (num_stubs > 0 && (addr >> 4) > (max_pc >> 4))
+				crossed_after_branch = true;
+			max_pc = addr;
+		}
 	}
 
 	inline bool lines_fit(uint16_t lo, uint16_t hi) const
@@ -459,25 +467,30 @@ struct GsuCompileCtx
 		return nl <= GSU_MAX_NLINES;
 	}
 
-	/* In cached mode, once we have passed a conditional branch (num_stubs > 0),
-	 * stop before crossing into a new 16-byte cache line so skipped fallthrough
-	 * lines never cause permanent coldM stalls. Before any branch (num_stubs == 0),
-	 * allow up to 4 cache lines (64 bytes) so multi-line LOOP/Bcc self-loops stay
-	 * whole without bloating straight-line chains into 8-line duplicates. */
+	/* In cached mode, never cross a new line after a conditional branch (num_stubs > 0)
+	 * so every line in [min_line..max_line] is unconditionally fetched and can be
+	 * inline-filled in ps2_gsu_jit_exec with zero coldM stalls. Before any branch,
+	 * allow up to 4 lines (<= 3u) even when cold so straddling LOOP bodies stay whole. */
 	inline bool cached_line_ok(uint16_t addr, int cur_insns) const
 	{
 		if (!cached)
-			return true;
+		{
+			if (!cache_active || cur_insns == 0 || (addr >> 4) == (max_pc >> 4))
+				return true;
+			return num_stubs == 0 && ((uint32_t)(addr >> 4) - (uint32_t)(min_pc >> 4)) <= 3u;
+		}
 		uint32_t fca = (uint32_t)((addr - cache_base) & 0xFFFFu);
 		if (fca >= 512u)
 			return false;
-		if (cur_insns == 0)
+		if (cur_insns == 0 || (addr >> 4) == (max_pc >> 4))
 			return true;
-		if (num_stubs == 0)
-			return (uint32_t)(addr >> 4) - (uint32_t)(min_pc >> 4) <= 3u;
+		if (num_stubs == 0 && ((uint32_t)(addr >> 4) - (uint32_t)(min_pc >> 4)) <= 3u)
+			return true;
+		/* At 21.4 MHz (cs=1, e.g. Yoshi's Island), allow crossing into already-warm
+		 * lines after branches (marks crossed_after_branch so inline fill is skipped). */
 		if (cs && (cache_mask & (1u << (fca >> 4))) != 0)
 			return true;
-		return (addr >> 4) == (max_pc >> 4);
+		return false;
 	}
 
 	inline void add_cyc(int32_t c)
@@ -558,7 +571,7 @@ struct GsuCompileCtx
 	 * without reading any flags (e.g. MERGE -> ADD -> SUB in Yoshi's loops). */
 	bool next_clobbers_all_flags(uint16_t scan, int cur_insns) const
 	{
-		int32_t cyc_cap = cached ? 128 : 64;
+		int32_t cyc_cap = cached ? 96 : 64;
 		if (cur_insns + 1 >= GSU_MAX_INSNS || num_stubs >= 14 || total_cyc + (int32_t)f_cost >= cyc_cap)
 			return false;
 		uint32_t dr = 0, na = 0, fb = 0;
@@ -594,6 +607,27 @@ struct GsuCompileCtx
 		return 0;
 	}
 
+	/* Inline check whether a constant cached target's 16-byte line is warm
+	 * (bCacheActive==1 is invariant in cached mode -> zero jal/jr BTAC misses!).
+	 * Writes up to 2 branch instructions into br_cold_out[0..1] that jump to the
+	 * cold exit stub on miss. */
+	inline int emit_inline_cached_target_chk(uint16_t const_target, uint32_t **br_cold_out)
+	{
+		e.lhu(R_T0, (int)offsetof(FxRegs_s, vCacheBaseReg), R_S0);
+		e.lw(R_T2, (int)offsetof(FxRegs_s, vCacheMask), R_S0);
+		e.srl(R_T0, R_T0, 4);
+		e.li16(R_T1, (uint16_t)(const_target >> 4));
+		e.subu(R_T1, R_T1, R_T0);
+		e.andi(R_T1, R_T1, 0x0FFF);
+		e.sltiu(R_AT, R_T1, 32);
+		br_cold_out[0] = e.beq(R_AT, R_ZERO);
+		e.srlv(R_T2, R_T2, R_T1);
+		e.andi(R_T2, R_T2, 1);
+		br_cold_out[1] = e.beq(R_T2, R_ZERO);
+		e.nop();
+		return 2;
+	}
+
 	/* Emit check_target + inline safe ds_op + chain for constant or dynamic ($a0) target.
 	 * On cold/mismatch target, subtracts branch_cyc and exits via exit_raw before ds_op.
 	 * Caller MUST have already included (branch_cyc + f_cost + ds_extra_cycles(ds_op)) in max_cyc! */
@@ -601,16 +635,27 @@ struct GsuCompileCtx
 	{
 		bool need_chk = cache_active &&
 		                !(is_const_target && (const_target >> 4) >= (min_pc >> 4) && (const_target >> 4) <= (max_pc >> 4));
-		uint32_t *br_cold = NULL;
+		uint32_t *br_cold[2] = { NULL, NULL };
+		int n_cold = 0;
+		bool inline_chk = false;
 		if (need_chk)
 		{
-			e.jal((const void *)ps2_gsu_jit_check_target);
-			if (is_const_target)
-				e.li16(R_A0, const_target);
+			if (is_const_target && cached)
+			{
+				n_cold = emit_inline_cached_target_chk(const_target, br_cold);
+				inline_chk = true;
+			}
 			else
-				e.andi(R_A0, R_A0, 0xFFFF);
-			br_cold = e.beq(R_V0, R_ZERO);
-			e.nop();
+			{
+				e.jal((const void *)ps2_gsu_jit_check_target);
+				if (is_const_target)
+					e.li16(R_A0, const_target);
+				else
+					e.andi(R_A0, R_A0, 0xFFFF);
+				br_cold[0] = e.beq(R_V0, R_ZERO);
+				e.nop();
+				n_cold = 1;
+			}
 		}
 
 		/* Hot path: target is cache-warm (or uncached as expected) & budget-safe! */
@@ -632,11 +677,14 @@ struct GsuCompileCtx
 		}
 
 		/* Cold path: exit cleanly BEFORE ds_op so interpreter handles cache fill / boundary */
-		if (br_cold)
+		if (n_cold)
 		{
-			e.patch_br(br_cold);
+			for (int k = 0; k < n_cold; k++)
+				e.patch_br(br_cold[k]);
 			if (branch_cyc != 0)
 				e.addiu(R_S1, R_S1, -branch_cyc);
+			if (inline_chk)
+				e.li16(R_A0, const_target);
 			e.sw(R_A0, 15 * 4, R_S0);
 			e.li16(R_T1, ds_op);
 			e.j((const void *)ps2_gsu_jit_exit_raw);
@@ -666,13 +714,24 @@ struct GsuCompileCtx
 	{
 		bool need_chk = cache_active &&
 		                !((target >> 4) >= (min_pc >> 4) && (target >> 4) <= (max_pc >> 4));
-		uint32_t *br_cold = NULL;
+		uint32_t *br_cold[2] = { NULL, NULL };
+		int n_cold = 0;
+		bool inline_chk = false;
 		if (need_chk)
 		{
-			e.jal((const void *)ps2_gsu_jit_check_target);
-			e.li16(R_A0, target);
-			br_cold = e.beq(R_V0, R_ZERO);
-			e.nop();
+			if (cached)
+			{
+				n_cold = emit_inline_cached_target_chk(target, br_cold);
+				inline_chk = true;
+			}
+			else
+			{
+				e.jal((const void *)ps2_gsu_jit_check_target);
+				e.li16(R_A0, target);
+				br_cold[0] = e.beq(R_V0, R_ZERO);
+				e.nop();
+				n_cold = 1;
+			}
 		}
 
 		uint32_t sreg = 0, dreg = 0, alt = 0, flag_b = 0;
@@ -705,11 +764,14 @@ struct GsuCompileCtx
 		else
 			emit_direct_link(next_pc);
 
-		if (br_cold)
+		if (n_cold)
 		{
-			e.patch_br(br_cold);
+			for (int k = 0; k < n_cold; k++)
+				e.patch_br(br_cold[k]);
 			if (branch_cyc != 0)
 				e.addiu(R_S1, R_S1, -branch_cyc);
+			if (inline_chk)
+				e.li16(R_A0, target);
 			e.sw(R_A0, 15 * 4, R_S0);
 			e.li16(R_T1, ds_op);
 			e.j((const void *)ps2_gsu_jit_exit_raw);
@@ -1269,6 +1331,7 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 	int32_t clean_max_cyc = 0;
 	int clean_num_stubs = 0;
 	int clean_insns = 0;
+	bool clean_crossed = false;
 
 	uint32_t sreg = 0, dreg = 0, alt = 0, flag_b = 0;
 	int insns = 0;
@@ -1286,6 +1349,7 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 		clean_max_cyc = c.max_cyc;
 		clean_num_stubs = c.num_stubs;
 		clean_insns = insns;
+		clean_crossed = c.crossed_after_branch;
 	};
 
 	auto restore_clean = [&]() {
@@ -1297,6 +1361,7 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 		c.total_cyc = clean_total_cyc;
 		c.max_cyc = clean_max_cyc;
 		c.num_stubs = clean_num_stubs;
+		c.crossed_after_branch = clean_crossed;
 		insns = clean_insns;
 		sreg = dreg = alt = flag_b = 0;
 	};
@@ -1307,7 +1372,7 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 		if (is_clean)
 		{
 			save_clean();
-			int32_t cyc_cap = cached ? 128 : 64;
+			int32_t cyc_cap = cached ? 96 : 64;
 			if (stop_after_clean || insns >= GSU_MAX_INSNS || (insns > 0 && c.total_cyc >= cyc_cap) ||
 			    c.pc >= 0xFFE8u || c.num_stubs >= 14)
 				break;
@@ -1484,13 +1549,24 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 
 				bool need_chk = c.cache_active &&
 				                !((target >> 4) >= (c.min_pc >> 4) && (target >> 4) <= (c.max_pc >> 4));
-				uint32_t *br_cold = NULL;
+				uint32_t *br_cold[2] = { NULL, NULL };
+				int n_cold = 0;
+				bool inline_chk = false;
 				if (need_chk)
 				{
-					c.e.jal((const void *)ps2_gsu_jit_check_target);
-					c.e.li16(R_A0, target);
-					br_cold = c.e.beq(R_V0, R_ZERO);
-					c.e.nop();
+					if (c.cached)
+					{
+						n_cold = c.emit_inline_cached_target_chk(target, br_cold);
+						inline_chk = true;
+					}
+					else
+					{
+						c.e.jal((const void *)ps2_gsu_jit_check_target);
+						c.e.li16(R_A0, target);
+						br_cold[0] = c.e.beq(R_V0, R_ZERO);
+						c.e.nop();
+						n_cold = 1;
+					}
 				}
 
 				int32_t extra = c.emit_simple_1byte(ds_op, sreg, dreg, alt, target);
@@ -1502,9 +1578,10 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 				else
 					c.emit_direct_link(target);
 
-				if (br_cold)
+				if (n_cold)
 				{
-					c.e.patch_br(br_cold);
+					for (int k = 0; k < n_cold; k++)
+						c.e.patch_br(br_cold[k]);
 					if (bcyc != 0)
 						c.e.addiu(R_S1, R_S1, -bcyc);
 					if (sreg)
@@ -1524,6 +1601,8 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 						c.e.ori(R_T0, R_T0, (int)st_bits);
 						c.e.sw(R_T0, (int)offsetof(FxRegs_s, vStatusReg), R_S0);
 					}
+					if (inline_chk)
+						c.e.li16(R_A0, target);
 					c.e.sw(R_A0, 15 * 4, R_S0);
 					c.e.li16(R_T1, ds_op);
 					c.e.j((const void *)ps2_gsu_jit_exit_raw);
@@ -1619,9 +1698,8 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 			uint16_t target = (uint16_t)(c.pc + 2 + (int)disp);
 			uint16_t fall = (uint16_t)(c.pc + 3u);
 			bool ds_is_prefix = gsu_is_prefix_op(ds_op);
-			bool is_self_tgt = (target == c.start_pc) || (ds_is_prefix && target == (uint16_t)(c.start_pc + 1u));
 			bool fall_hot = c.lines_fit(c.min_pc, fall) && c.cached_line_ok(fall, insns + 1) &&
-			                (!is_self_tgt || (fall >> 4) == ((uint16_t)(c.pc + 2u) >> 4));
+			                (!c.cached || (fall >> 4) == ((uint16_t)(c.pc + 2u) >> 4));
 
 			if (!gsu_is_safe_delay_slot(ds_op) && !ds_is_prefix)
 			{
@@ -1681,13 +1759,33 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 
 			if (!fall_hot)
 			{
-				/* Fallthrough line is cold: exit cleanly before ds_op so interpreter fills it */
-				c.flush_cyc();
-				c.e.li16(R_T0, fall);
-				c.e.sw(R_T0, 15 * 4, R_S0);
-				c.e.li16(R_T1, ds_op);
-				c.e.j((const void *)ps2_gsu_jit_exit_raw);
-				c.e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+				/* Fallthrough crosses a cache line: chain natively when warm, else exit_raw to fill! */
+				int32_t bcyc = c.pending_cyc;
+				c.pending_cyc = 0;
+				if (!ds_is_prefix)
+				{
+					int32_t tcyc = c.total_cyc + (int32_t)c.f_cost + c.ds_extra_cycles(ds_op);
+					if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+					c.emit_checked_ds_chain(true, fall, ds_op, bcyc);
+				}
+				else if ((fall & 0xFu) != 0xFu && fall < 0xFFE8u &&
+				         gsu_can_inline_prefixed_1byte(c.prg[fall], ds_op))
+				{
+					int32_t tcyc = c.total_cyc + (int32_t)(c.f_cost * 2u) +
+					               c.prefixed_1byte_extra_cycles(c.prg[fall], ds_op);
+					if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+					c.emit_checked_prefixed_chain(fall, ds_op, bcyc);
+				}
+				else
+				{
+					if (bcyc != 0)
+						c.e.addiu(R_S1, R_S1, -bcyc);
+					c.e.li16(R_T0, fall);
+					c.e.sw(R_T0, 15 * 4, R_S0);
+					c.e.li16(R_T1, ds_op);
+					c.e.j((const void *)ps2_gsu_jit_exit_raw);
+					c.e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+				}
 				insns++;
 				ended = true;
 				break;
@@ -1801,13 +1899,12 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 
 			if (!fall_hot)
 			{
-				/* Fallthrough line is cold (e.g. LOOP1 08:C70C..C70F -> C710): exit cleanly on final R12==0! */
-				c.flush_cyc();
-				c.e.li16(R_T0, fall);
-				c.e.sw(R_T0, 15 * 4, R_S0);
-				c.e.li16(R_T1, ds_op);
-				c.e.j((const void *)ps2_gsu_jit_exit_raw);
-				c.e.sb(R_T1, (int)offsetof(FxRegs_s, vPipe), R_S0);
+				/* Fallthrough crosses a cache line: chain natively when warm, else exit_raw to fill! */
+				int32_t tcyc = c.total_cyc + (int32_t)c.f_cost + c.ds_extra_cycles(ds_op);
+				if (tcyc > c.max_cyc) c.max_cyc = tcyc;
+				int32_t bcyc = c.pending_cyc;
+				c.pending_cyc = 0;
+				c.emit_checked_ds_chain(true, fall, ds_op, bcyc);
 				insns++;
 				ended = true;
 				break;
@@ -2403,7 +2500,7 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 
 	uint32_t mc_meta = (c.max_cyc > 4095) ? 4095u : (uint32_t)c.max_cyc;
 	uint32_t meta = (min_line & 0xFFFu) | ((nlines & 0xFFu) << 12) | ((mc_meta & 0xFFFu) << 20);
-	return gsu_insert(tag, (void *)c.e.base, meta);
+	return gsu_insert(tag, (void *)c.e.base, meta, c.crossed_after_branch ? 0u : 1u);
 }
 
 extern "C" void *ps2_gsu_jit_resolve_link(uint32_t *slot, uint32_t target_pc, uint32_t tag_hi, uint32_t line_verified)
@@ -2448,7 +2545,10 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	if (__builtin_expect(!gsu_ready && !gsu_ensure_alloc(), 0))
 		return cycles;
 	if (cycles >= budget || budget - cycles <= GSU.vCostCache)
+	{
+		*out_clean = 2;
 		return cycles;
+	}
 
 	uint32_t bank = GSU.vPrgBankReg & 0x7Fu;
 	if (bank >= 0x70u && bank <= 0x73u)
@@ -2476,7 +2576,7 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	                  ((GSU.vMode & 3u) << 25) | (ms0 << 24) | (cs << 23) | (bank << 16);
 	uint32_t tag = tag_hi | start_pc;
 
-	uint32_t l0_idx = (tag ^ (tag >> 6) ^ (tag >> 12)) & GSU_L0_MASK;
+	uint32_t l0_idx = (tag ^ (tag >> 8) ^ (tag >> 16)) & GSU_L0_MASK;
 	const GsuJitEntry *ent = &gsu_l0[l0_idx];
 	if (__builtin_expect(ent->tag != tag, 0))
 	{
@@ -2494,7 +2594,10 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 
 	uint32_t max_cyc = (ent->meta >> 20) & 0xFFFu;
 	if (budget - cycles <= max_cyc)
+	{
+		*out_clean = 2;
 		return cycles;
+	}
 	if (cache_active)
 	{
 		uint32_t min_line = ent->meta & 0xFFFu;
@@ -2503,8 +2606,22 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 		if (cached)
 		{
 			uint32_t mask = (1u << nlines) - 1u;
-			if (off > (32u - nlines) || ((GSU.vCacheMask >> off) & mask) != mask)
+			if (off > (32u - nlines))
 				return cycles;
+			uint32_t missing = mask & ~(GSU.vCacheMask >> off);
+			if (__builtin_expect(missing != 0, 0))
+			{
+				if (!ent->pad)
+					return cycles;
+				uint32_t fill_cyc = (uint32_t)__builtin_popcount(missing) * (GSU.vCostMem << 4);
+				if (budget - cycles <= max_cyc + fill_cyc)
+				{
+					*out_clean = 2;
+					return cycles;
+				}
+				GSU.vCacheMask |= (missing << off);
+				cycles += fill_cyc;
+			}
 		}
 		else
 		{

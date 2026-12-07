@@ -697,8 +697,10 @@ static void SetupOBJ (void)
 		{
 			GFX.OBJLines[i].RTOFlags = 0;
 			GFX.OBJLines[i].Tiles = Settings.MaxSpriteTilesPerLine;
+#ifndef _EE
 			for (int j = 0; j < sprite_limit; j++)
 				GFX.OBJLines[i].OBJ[j].Sprite = -1;
+#endif
 		}
 
 		uint8	FirstSprite = PPU.FirstSprite;
@@ -760,8 +762,25 @@ static void SetupOBJ (void)
 			S = (S + 1) & 0x7f;
 		} while (S != FirstSprite);
 
+#ifdef _EE
+		if (LineOBJ[0] < sprite_limit)
+		{
+			GFX.OBJLines[0].OBJ[LineOBJ[0]].Sprite = -1;
+			GFX.OBJLines[0].OBJ[sprite_limit - 1].Sprite = -1;
+		}
+		for (int Y = 1; Y < SNES_HEIGHT_EXTENDED; Y++)
+		{
+			GFX.OBJLines[Y].RTOFlags |= GFX.OBJLines[Y - 1].RTOFlags;
+			if (LineOBJ[Y] < sprite_limit)
+			{
+				GFX.OBJLines[Y].OBJ[LineOBJ[Y]].Sprite = -1;
+				GFX.OBJLines[Y].OBJ[sprite_limit - 1].Sprite = -1;
+			}
+		}
+#else
 		for (int Y = 1; Y < SNES_HEIGHT_EXTENDED; Y++)
 			GFX.OBJLines[Y].RTOFlags |= GFX.OBJLines[Y - 1].RTOFlags;
+#endif
 	}
 	else // evil FirstSprite+Y case
 	{

@@ -99,7 +99,8 @@ extern "C" uint32 ps2_jit_io_r16(uint32 addr, uint32 wrap)
 
 static inline uint32 check_bail_after_write(int32 old_fast)
 {
-	uint32 slow = (uint32)CPU.NMIPending | CPU.IRQLine | CPU.IRQExternal | CPU.WaitingForInterrupt |
+	uint32 irq_active = (CPU.IRQLine | CPU.IRQExternal) & (uint32)((Registers.PL & IRQ) == 0);
+	uint32 slow = (uint32)CPU.NMIPending | irq_active | CPU.WaitingForInterrupt |
 		      (uint32)Timings.IRQFlagChanging | (CPU.Flags & SCAN_KEYS_FLAG) |
 		      (uint32)(CPU.FastROMSpeed != old_fast);
 	int32 lim = CPU.NextEvent < Timings.NextIRQTimer ? CPU.NextEvent : Timings.NextIRQTimer;

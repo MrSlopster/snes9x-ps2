@@ -4901,7 +4901,7 @@ uint32 fx_run (uint32 nInstructions)
 				uint32 step_limit;
 				if (bank >= 0x70u && bank <= 0x73u)
 					step_limit = nInstructions;
-				else if (jit_stalled && rem <= 64u)
+				else if (clean == 2 || (jit_stalled && rem <= 64u))
 					step_limit = nInstructions;
 				else if (jit_stalled)
 					step_limit = cycles + 16u;
