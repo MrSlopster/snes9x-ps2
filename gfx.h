@@ -227,6 +227,7 @@ void S9xGSOBJEnd (void);
 #ifdef _MIPS_ARCH_R5900
 bool8 S9xGSDrawOBJS (int D);
 bool8 S9xGSDrawBackground (int bg, uint8 Zh, uint8 Zl);
+bool8 S9xGSDrawBackgroundOffset (int bg, uint8 Zh, uint8 Zl, int VOffOff);
 #endif
 extern uint8 S9xGSTileValid2[4096], S9xGSTileValid4[2048], S9xGSTileValid8[1024];
 /* Mode 7 reads the first 32 KB of VRAM as words: low byte = map cell

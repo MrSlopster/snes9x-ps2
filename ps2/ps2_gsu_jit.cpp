@@ -94,10 +94,10 @@ static void ps2_gsu_cmode_recompute(void)
 
 /* ---- Block Cache (512 sets x 4 ways) & 256 KB Code Buffer ----------- */
 
-#define GSU_SETS        512
+#define GSU_SETS        2048
 #define GSU_SET_MASK    (GSU_SETS - 1)
 #define GSU_WAYS        4
-#define GSU_CODE_WORDS  (256 * 1024) /* 1 MB */
+#define GSU_CODE_WORDS  (1024 * 1024) /* 4 MB */
 #define GSU_MAX_INSNS   24
 #define GSU_MAX_NLINES  15
 #define GSU_REJECT      ((void *)ps2_gsu_jit_exit_pc)
@@ -118,7 +118,7 @@ static bool gsu_ready = false;
 
 static inline uint32_t gsu_set_index(uint32_t tag)
 {
-	return (tag ^ (tag >> 9)) & GSU_SET_MASK;
+	return (tag ^ (tag >> 9) ^ (tag >> 18)) & GSU_SET_MASK;
 }
 
 static inline const GsuJitEntry *gsu_lookup(uint32_t tag)

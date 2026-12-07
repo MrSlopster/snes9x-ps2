@@ -1353,6 +1353,10 @@ static void DrawBackgroundMosaic (int bg, uint8 Zh, uint8 Zl)
 
 static void DrawBackgroundOffset (int bg, uint8 Zh, uint8 Zl, int VOffOff)
 {
+#ifdef _MIPS_ARCH_R5900
+	if (S9xGSDrawBackgroundOffset(bg, Zh, Zl, VOffOff))
+		return;
+#endif
 	BG.TileAddress = PPU.BG[bg].NameBase << 1;
 
 	uint32	Tile;

@@ -1785,6 +1785,266 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 	#undef GS_TILE_PLUS
 	return TRUE;
 }
+
+/* Direct GS offset-per-tile (Mode 2 / Mode 4) batcher: merges consecutive
+ * scanlines with identical OPT/scroll rows and emits full 8-line-tall tiles
+ * per column instead of 8x1 strips (Star Fox: ~19,900 -> ~2,500 tiles/frame). */
+bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
+{
+	if (!band_active || PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
+		return FALSE;
+
+	BG.TileAddress = PPU.BG[bg].NameBase << 1;
+	const unsigned clip_count = GFX.Clip[bg].Count;
+	if (clip_count == 0)
+		return TRUE;
+
+	uint16 *BPS0 = (uint16 *)&Memory.VRAM[PPU.BG[2].SCBase << 1];
+	uint16 *BPS1 = (PPU.BG[2].SCSize & 1) ? BPS0 + 1024 : BPS0;
+	if (BPS1 >= (uint16 *)(Memory.VRAM + 0x10000))
+		BPS1 -= 0x8000;
+	uint16 *BPS2 = (PPU.BG[2].SCSize & 2) ? BPS1 + 1024 : BPS0;
+	if (BPS2 >= (uint16 *)(Memory.VRAM + 0x10000))
+		BPS2 -= 0x8000;
+	uint16 *BPS3 = (PPU.BG[2].SCSize & 1) ? BPS2 + 1024 : BPS2;
+	if (BPS3 >= (uint16 *)(Memory.VRAM + 0x10000))
+		BPS3 -= 0x8000;
+
+	uint16 *SC0 = (uint16 *)&Memory.VRAM[PPU.BG[bg].SCBase << 1];
+	uint16 *SC1 = (PPU.BG[bg].SCSize & 1) ? SC0 + 1024 : SC0;
+	if (SC1 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC1 -= 0x8000;
+	uint16 *SC2 = (PPU.BG[bg].SCSize & 2) ? SC1 + 1024 : SC0;
+	if (SC2 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC2 -= 0x8000;
+	uint16 *SC3 = (PPU.BG[bg].SCSize & 1) ? SC2 + 1024 : SC2;
+	if (SC3 >= (uint16 *)(Memory.VRAM + 0x10000))
+		SC3 -= 0x8000;
+
+	const bool tile_h8 = (BG.TileSizeH == 8);
+	const bool tile_v16 = (BG.TileSizeV == 16);
+	const uint32 OffsetMask = tile_h8 ? 0x1ffu : 0x3ffu;
+	const int OffsetShift = tile_v16 ? 4 : 3;
+	const bool off_h8 = (BG.OffsetSizeH == 8);
+	const uint32 Offset2Mask = (BG.OffsetSizeH == 16) ? 0x3ffu : 0x1ffu;
+	const int Offset2Shift = (BG.OffsetSizeV == 16) ? 4 : 3;
+	const uint32 OffsetEnableMask = 0x2000u << bg;
+
+	const uint32 tile_shift = BG.TileShift;
+	const uint32 tile_addr_base = BG.TileAddress;
+	const Atlas &a = atlas[tile_shift - 4];
+	const u64 base_tex0 = a.tex0;
+	uint8 * __restrict__ const buf = BG.Buffer;
+	uint8 * __restrict__ const buffered = BG.Buffered;
+	uint8 * __restrict__ const valid = a.valid;
+	const int xs = band_xscale;
+	const unsigned pal_shift = BG.PaletteShift;
+	const unsigned pal_mask = BG.PaletteMask;
+	const unsigned start_pal = BG.StartPalette;
+	const bool dc_mode = BG.DirectColourMode;
+	const int clut0 = vram->clut[0] >> 6;
+	const int clut1 = vram->clut[1] >> 6;
+	const int clut20 = vram->clut[2] >> 6;
+	const int clut21 = vram->clut[3] >> 6;
+
+	set_ztest(ZTST_GREATER);
+
+	#define GS_TILE_PLUS(t, x) (((t) & 0xfc00u) | (((t) + (x)) & 0x3ffu))
+
+	for (unsigned clip = 0; clip < clip_count; clip++)
+	{
+		GFX.ClipColors = !(GFX.Clip[bg].DrawMode[clip] & 1);
+		bool math = BG.EnableMath && (GFX.Clip[bg].DrawMode[clip] & 2);
+		unsigned rgb = GFX.ClipColors ? 0 : 0x808080;
+		unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
+		const u64 rgbaq = (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+
+		const uint32 clip_left = GFX.Clip[bg].Left[clip];
+		const uint32 clip_right = GFX.Clip[bg].Right[clip];
+		if (clip_left >= clip_right)
+			continue;
+
+		for (uint32 Y0 = GFX.StartY; Y0 <= GFX.EndY; )
+		{
+			uint32 VOff = LineData[Y0].BG[2].VOffset - 1u;
+			uint32 HOff = LineData[Y0].BG[2].HOffset;
+			uint32 HOffsetRow = VOff >> Offset2Shift;
+			uint32 VOffsetRow = (VOff + (uint32)VOffOff) >> Offset2Shift;
+			uint32 HScroll = LineData[Y0].BG[bg].HOffset;
+			uint32 VScroll = LineData[Y0].BG[bg].VOffset;
+
+			uint32 Y1 = Y0;
+			while (Y1 < GFX.EndY)
+			{
+				uint32 yn = Y1 + 1u;
+				uint32 vn = LineData[yn].BG[2].VOffset - 1u;
+				if ((vn >> Offset2Shift) != HOffsetRow ||
+				    ((vn + (uint32)VOffOff) >> Offset2Shift) != VOffsetRow ||
+				    LineData[yn].BG[2].HOffset != HOff ||
+				    LineData[yn].BG[bg].HOffset != HScroll ||
+				    LineData[yn].BG[bg].VOffset != VScroll)
+					break;
+				Y1 = yn;
+			}
+
+			uint16 *s1 = (HOffsetRow & 0x20) ? BPS2 : BPS0;
+			uint16 *s2 = (HOffsetRow & 0x20) ? BPS3 : BPS1;
+			s1 += (HOffsetRow & 0x1f) << 5;
+			s2 += (HOffsetRow & 0x1f) << 5;
+			uint16 *sv = ((VOffsetRow & 0x20) ? BPS2 : BPS0) + ((VOffsetRow & 0x1f) << 5);
+			int32 VOffsetOffset = (int32)(sv - s1);
+
+			uint32 Left = clip_left;
+			uint32 Width = clip_right - clip_left;
+			bool left_edge = (Left < (8u - (HScroll & 7u)));
+
+			while (Left < clip_right)
+			{
+				uint32 VOffset, HOffset;
+				if (left_edge)
+				{
+					VOffset = VScroll;
+					HOffset = HScroll;
+					left_edge = false;
+				}
+				else
+				{
+					uint32 HOffTile = ((HOff + Left - 1u) & Offset2Mask) >> 3;
+					uint16 *s;
+					if (off_h8)
+						s = (HOffTile > 31) ? (s2 + (HOffTile & 0x1f)) : (s1 + HOffTile);
+					else
+						s = (HOffTile > 63) ? (s2 + ((HOffTile >> 1) & 0x1f)) : (s1 + (HOffTile >> 1));
+
+					uint16 HCellOffset = READ_WORD(s);
+					uint16 VCellOffset;
+					if (VOffOff)
+						VCellOffset = READ_WORD(s + VOffsetOffset);
+					else
+					{
+						if (HCellOffset & 0x8000)
+						{
+							VCellOffset = HCellOffset;
+							HCellOffset = 0;
+						}
+						else
+							VCellOffset = 0;
+					}
+
+					VOffset = (VCellOffset & OffsetEnableMask) ? (uint32)(VCellOffset + 1u) : VScroll;
+					HOffset = (HCellOffset & OffsetEnableMask) ? ((HCellOffset & ~7u) | (HScroll & 7u)) : HScroll;
+				}
+
+				uint32 HPos = (HOffset + Left) & OffsetMask;
+				uint32 HTile = HPos >> 3;
+				uint32 l = HPos & 7u;
+				uint32 w = 8u - l;
+				if (w > Width)
+					w = Width;
+
+				for (uint32 y = Y0; y <= Y1; )
+				{
+					int line = (int)((y + VOffset) & 7u);
+					uint32 dy = 8u - (uint32)line;
+					if (y + dy - 1u > Y1)
+						dy = Y1 - y + 1u;
+
+					uint32 t1 = ((VOffset + y) & 8u) ? 16u : 0u;
+					uint32 t2 = t1 ^ 16u;
+					uint32 TilemapRow = (VOffset + y) >> OffsetShift;
+					uint16 *b1 = (TilemapRow & 0x20) ? SC2 : SC0;
+					uint16 *b2 = (TilemapRow & 0x20) ? SC3 : SC1;
+					b1 += (TilemapRow & 0x1f) << 5;
+					b2 += (TilemapRow & 0x1f) << 5;
+					uint16 *t;
+					if (tile_h8)
+						t = (HTile > 31) ? (b2 + (HTile & 0x1f)) : (b1 + HTile);
+					else
+						t = (HTile > 63) ? (b2 + ((HTile >> 1) & 0x1f)) : (b1 + (HTile >> 1));
+
+					uint32 Tile = READ_WORD(t);
+					if (tile_v16)
+						Tile = GS_TILE_PLUS(Tile, (Tile & V_FLIP) ? t2 : t1);
+					if (!tile_h8)
+						Tile = GS_TILE_PLUS(Tile, (Tile & H_FLIP) ? (1u - (HTile & 1u)) : (HTile & 1u));
+
+					uint32 TileAddr = (tile_addr_base + ((Tile & 0x3ff) << tile_shift)) & 0xffff;
+					uint32 n = TileAddr >> tile_shift;
+					uint8 bf = buffered[n];
+					if (__builtin_expect(!bf, 0))
+					{
+						if (tile_shift == 5)
+							bf = S9xConvertTile4(&buf[n << 6], TileAddr, Tile & 0x3ff);
+						else if (tile_shift == 4)
+							bf = S9xConvertTile2(&buf[n << 6], TileAddr, Tile & 0x3ff);
+						else
+							bf = BG.ConvertTile(&buf[n << 6], TileAddr, Tile & 0x3ff);
+						buffered[n] = bf;
+					}
+					if (bf != BLANK_TILE)
+					{
+						if (__builtin_expect(!valid[n], 0))
+							tile_upload(a, n, &buf[n << 6]);
+
+						int tx, ty;
+						tile_xy(a, n, tx, ty);
+						int u0, u1, v0, v1;
+						if (Tile & H_FLIP)
+						{
+							u0 = (tx + 7 - (int)l) * 16 + 8;
+							u1 = u0 - (int)w * 16;
+						}
+						else
+						{
+							u0 = (tx + (int)l) * 16 + 8;
+							u1 = u0 + (int)w * 16;
+						}
+						if (Tile & V_FLIP)
+						{
+							v0 = (ty + 7 - line) * 16 + 8;
+							v1 = v0 - (int)dy * 16;
+						}
+						else
+						{
+							v0 = (ty + line) * 16 + 8;
+							v1 = v0 + (int)dy * 16;
+						}
+
+						int cbp;
+						if (tile_shift == 5)
+						{
+							unsigned base = ((Tile >> pal_shift) & pal_mask) + start_pal;
+							cbp = clut0 + ((base >> 4) & 15);
+						}
+						else if (tile_shift == 4)
+						{
+							unsigned base = ((Tile >> pal_shift) & pal_mask) + start_pal;
+							cbp = ((base & 0x40) ? clut21 : clut20) + ((base >> 2) & 15);
+						}
+						else
+						{
+							cbp = dc_mode ? (vram->clut_dc[(Tile >> 10) & 7] >> 6) : clut1;
+						}
+
+						u64 tex0 = base_tex0 | ((u64)cbp << 37);
+						unsigned z = (Tile & 0x2000) ? Zh : Zl;
+						ps2_gs_stats.tiles++;
+						tile_emit(tex0, rgbaq, GS_SET_UV(u0, v0), xyz((int)Left * xs, (int)y, z), GS_SET_UV(u1, v1),
+							  xyz(((int)Left + (int)w) * xs, (int)(y + dy), z));
+					}
+					y += dy;
+				}
+
+				Left += w;
+				Width -= w;
+			}
+			Y0 = Y1 + 1u;
+		}
+	}
+
+	#undef GS_TILE_PLUS
+	return TRUE;
+}
 #endif
 
 static inline int tile_cbp(uint32 Tile)
