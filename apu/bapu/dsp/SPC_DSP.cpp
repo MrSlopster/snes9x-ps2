@@ -1719,6 +1719,26 @@ int SPC_DSP::fast_run( int n )
 				if ( !v->env && v->env_mode == env_release )
 					break;
 
+#ifdef _EE
+				if ( quiet > 0 && (header & 3) != 1 && (brr_offset & 1) )
+				{
+					int const pos = ((brr_offset - 1) << 13) + interp_pos;
+					if ( pos < 0x10000 )
+					{
+						int const rem = quiet < (n - j) ? quiet : (n - j);
+						int const pos_last = pos + (rem - 1) * pitch;
+						if ( pos_last < 0x10000 )
+						{
+							envx       = v->env >> 4;
+							brr_offset = 1 + ((pos_last >> 14) << 1);
+							interp_pos = (pos_last & 0x3FFF) + pitch;
+							j         += rem;
+							quiet     -= rem;
+							continue;
+						}
+					}
+				}
+#else
 				if ( quiet > 0 && (header & 3) != 1 && interp_pos < 0x4000 )
 				{
 					int const rem = quiet < (n - j) ? quiet : (n - j);
@@ -1731,6 +1751,7 @@ int SPC_DSP::fast_run( int n )
 						continue;
 					}
 				}
+#endif
 
 				envx = v->env >> 4;
 
@@ -1802,11 +1823,28 @@ int SPC_DSP::fast_run( int n )
 				fast_sink->key_off( fast_time + j, i );
 			}
 			int const rem = n - j;
+#ifdef _EE
+			if ( brr_offset & 1 )
+			{
+				int const pos = ((brr_offset - 1) << 13) + interp_pos;
+				if ( pos < 0x10000 )
+				{
+					int const pos_last = pos + (rem - 1) * pitch;
+					if ( pos_last < 0x10000 )
+					{
+						brr_offset = 1 + ((pos_last >> 14) << 1);
+						interp_pos = (pos_last & 0x3FFF) + pitch;
+						j = n;
+					}
+				}
+			}
+#else
 			if ( interp_pos < 0x4000 && interp_pos + (rem - 1) * pitch < 0x4000 )
 			{
 				interp_pos += rem * pitch;
 				j = n;
 			}
+#endif
 			for ( ; j < n; j++ )
 			{
 				if ( interp_pos >= 0x4000 && (brr_offset += 2) >= brr_block_size )
