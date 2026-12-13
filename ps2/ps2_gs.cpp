@@ -2303,27 +2303,12 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 				unsigned r = n - (q << 6) + q;
 				int tx = (int)(8u + (r << 3));
 				int ty = (int)(8u + (q << 3));
-				int u0_p, du, v0_p, dv;
-				if (Tile & H_FLIP)
-				{
-					u0_p = tx + 7 - l;
-					du = -w;
-				}
-				else
-				{
-					u0_p = tx + l;
-					du = w;
-				}
-				if (Tile & V_FLIP)
-				{
-					v0_p = ty + 7 - line;
-					dv = -(int)dy;
-				}
-				else
-				{
-					v0_p = ty + line;
-					dv = (int)dy;
-				}
+				int hflip = (Tile & H_FLIP) != 0;
+				int vflip = (Tile & V_FLIP) != 0;
+				int u0_p = hflip ? (tx + 7 - l) : (tx + l);
+				int du = hflip ? -w : w;
+				int v0_p = vflip ? (ty + 7 - line) : (ty + line);
+				int dv = vflip ? -(int)dy : (int)dy;
 
 				int cbp = clut0 + ((int)(Tile >> 10) & 7);
 				u64 tex0 = base_tex0 | ((u64)cbp << 37);
