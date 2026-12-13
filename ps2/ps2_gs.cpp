@@ -210,14 +210,24 @@ static inline void vu1_close(void)
 {
 	if (vu1_tag)
 	{
-		u32 unpack = (vu1_prog == VU1_PC_TILES)
-				     ? VIF_CMD_UNPACK_V4_16_DBL(vu1_count * 2u)
-				     : VIF_CMD_UNPACK_V4_32_DBL(vu1_count * 2u);
-		vu1_tag[1] = (u64)VIF_CMD_ITOP(vu1_count) | ((u64)unpack << 32);
-		pending_mscal = (int)vu1_prog;
+		if (__builtin_expect(vu1_count == 0, 0))
+		{
+			if (vu1_tag[0] == 0ull)
+				sp = vu1_tag;
+			else
+				vu1_tag[1] = 0ull; /* keep merged MSCAL */
+		}
+		else
+		{
+			u32 unpack = (vu1_prog == VU1_PC_TILES)
+					     ? VIF_CMD_UNPACK_V4_16_DBL(vu1_count * 2u)
+					     : VIF_CMD_UNPACK_V4_32_DBL(vu1_count * 2u);
+			vu1_tag[1] = (u64)VIF_CMD_ITOP(vu1_count) | ((u64)unpack << 32);
+			pending_mscal = (int)vu1_prog;
+			vu1_dirty = true;
+		}
 		vu1_tag = NULL;
 		vu1_count = 0;
-		vu1_dirty = true;
 		vu1_tile_tex0 = ~0ull;
 		vu1_tile_rgbaq = ~0ull;
 	}
@@ -1830,6 +1840,11 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 
 	set_ztest(ZTST_GREATER);
 
+	u64 *lsp = NULL;
+	unsigned lcnt = 0;
+	u64 ltex0 = 0;
+	uint32 tiles_emitted = 0;
+
 	auto emit_bg_tile = [&](uint32 Tile, int x0_snes, int sp_px, int w, int y, int line, int dy, u64 rgbaq)
 		__attribute__((always_inline)) {
 		uint32 TileAddr = (tile_addr_base + ((Tile & 0x3ff) << tile_shift)) & 0xffff;
@@ -1848,31 +1863,20 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 		if (bf == BLANK_TILE)
 			return;
 		if (__builtin_expect(!valid[n], 0))
+		{
+			sp = lsp; vu1_count = lcnt;
 			tile_upload(a, n, &buf[n << 6]);
+			lsp = sp; lcnt = vu1_count; ltex0 = ~0ull;
+		}
 
 		int tx, ty;
 		tile_xy(a, n, tx, ty);
-		int u0_p, du, v0_p, dv;
-		if (Tile & H_FLIP)
-		{
-			u0_p = tx + 7 - sp_px;
-			du = -w;
-		}
-		else
-		{
-			u0_p = tx + sp_px;
-			du = w;
-		}
-		if (Tile & V_FLIP)
-		{
-			v0_p = ty + 7 - line;
-			dv = -dy;
-		}
-		else
-		{
-			v0_p = ty + line;
-			dv = dy;
-		}
+		int hflip = (Tile & H_FLIP) != 0;
+		int vflip = (Tile & V_FLIP) != 0;
+		int u0_p = hflip ? (tx + 7 - sp_px) : (tx + sp_px);
+		int du = hflip ? -w : w;
+		int v0_p = vflip ? (ty + 7 - line) : (ty + line);
+		int dv = vflip ? -dy : dy;
 
 		int cbp;
 		if (tile_shift == 5)
@@ -1891,9 +1895,26 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 		}
 
 		u64 tex0 = base_tex0 | ((u64)cbp << 37);
+		if (__builtin_expect(tex0 != ltex0, 0))
+		{
+			sp = lsp; vu1_count = lcnt;
+			tile_emit_setup(tex0, rgbaq);
+			lsp = sp; lcnt = vu1_count; ltex0 = tex0;
+		}
 		unsigned z = (Tile & 0x2000) ? Zh : Zl;
-		ps2_gs_stats.tiles++;
-		tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0_snes * xs, y, du, dv, w * xs, z);
+		tiles_emitted++;
+		int x0_gs = x0_snes * xs;
+		int dx_gs = w * xs;
+		u64 lo = (u64)(u16)u0_p | ((u64)(u16)v0_p << 16) | ((u64)(u16)x0_gs << 32) | ((u64)(u16)y << 48);
+		u64 hi = (u64)(u16)du | ((u64)(u16)dv << 16) | ((u64)(u16)dx_gs << 32) | ((u64)(u16)z << 48);
+		sq_pair(lsp, lo, hi);
+		lsp += 2;
+		if (__builtin_expect(++lcnt == VU1_BATCH_MAX, 0))
+		{
+			sp = lsp; vu1_count = lcnt;
+			vu1_close();
+			lsp = sp; lcnt = 0; ltex0 = ~0ull;
+		}
 	};
 
 	#define GS_TILE_PLUS(t, x) (((t) & 0xfc00u) | (((t) + (x)) & 0x3ffu))
@@ -1905,6 +1926,10 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 		unsigned rgb = GFX.ClipColors ? 0 : 0x808080;
 		unsigned alpha = (screen_sub || math) ? 0x80 : 0x40;
 		const u64 rgbaq = (u64)rgb | ((u64)alpha << 24) | ((u64)0x3f800000 << 32);
+
+		lsp = sp;
+		lcnt = vu1_count;
+		ltex0 = (vu1_tag && vu1_prog == VU1_PC_TILES && vu1_tile_rgbaq == rgbaq) ? vu1_tile_tex0 : ~0ull;
 
 		uint32 Lines;
 		for (uint32 Y = GFX.StartY; Y <= GFX.EndY; Y += Lines)
@@ -1993,7 +2018,10 @@ bool8 S9xGSDrawBackground(int bg, uint8 Zh, uint8 Zl)
 				}
 			}
 		}
+		sp = lsp;
+		vu1_count = lcnt;
 	}
+	ps2_gs_stats.tiles += tiles_emitted;
 
 	#undef GS_TILE_PLUS
 	return TRUE;
@@ -2267,11 +2295,9 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 	const int clut0 = vram->clut[0] >> 6;
 	uint32 tiles_emitted = 0;
 
-	if (!vu1_tag || vu1_prog != VU1_PC_TILES || rgbaq != vu1_tile_rgbaq)
-		tile_emit_setup(vu1_tile_tex0 ? vu1_tile_tex0 : base_tex0, rgbaq);
 	u64 *lsp = sp;
 	unsigned lcnt = vu1_count;
-	u64 ltex0 = vu1_tile_tex0;
+	u64 ltex0 = (vu1_tag && vu1_prog == VU1_PC_TILES && vu1_tile_rgbaq == rgbaq) ? vu1_tile_tex0 : ~0ull;
 
 	for (int ci = 0; ci < ncols; ci++)
 	{
@@ -2306,9 +2332,7 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 				{
 					sp = lsp; vu1_count = lcnt;
 					tile_upload(a, n, &buf[n << 6]);
-					if (!vu1_tag || vu1_prog != VU1_PC_TILES)
-						tile_emit_setup(base_tex0 | ((u64)(clut0 + ((int)(Tile >> 10) & 7)) << 37), rgbaq);
-					lsp = sp; lcnt = vu1_count; ltex0 = vu1_tile_tex0;
+					lsp = sp; lcnt = vu1_count; ltex0 = ~0ull;
 				}
 
 				unsigned q = (n + (n >> 6) + 1u) >> 6;
@@ -2340,12 +2364,105 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 				{
 					sp = lsp; vu1_count = lcnt;
 					vu1_close();
-					tile_emit_setup(ltex0, rgbaq);
-					lsp = sp; lcnt = vu1_count;
+					lsp = sp; lcnt = 0; ltex0 = ~0ull;
 				}
 			}
 			y += dy;
 		}
+	}
+	sp = lsp;
+	vu1_count = lcnt;
+	ps2_gs_stats.tiles += tiles_emitted;
+}
+
+/* Separated noinline helper for row-major Mode 2 OPT without per-column V-OPT
+ * (e.g. Star Fox BG0 3D viewport) with register-cached VU1 emitter state. */
+static __attribute__((noinline)) void draw_bg_offset_flat_rows(
+	const OptCol * __restrict__ cols, int ncols, uint32 Y0, uint32 Y1, uint32 VScroll,
+	const uint16 *SC0, const uint16 *SC1, const uint16 *SC2, const uint16 *SC3,
+	uint32 tile_base_idx, u64 rgbaq, uint8 Zh, uint8 Zl)
+{
+	const Atlas &a = atlas[1]; /* 4bpp: cols == 63 */
+	const u64 base_tex0 = a.tex0;
+	uint8 * __restrict__ const buf = BG.Buffer;
+	uint8 * __restrict__ const buffered = BG.Buffered;
+	uint8 * __restrict__ const valid = a.valid;
+	const int clut0 = vram->clut[0] >> 6;
+	uint32 tiles_emitted = 0;
+
+	u64 *lsp = sp;
+	unsigned lcnt = vu1_count;
+	u64 ltex0 = (vu1_tag && vu1_prog == VU1_PC_TILES && vu1_tile_rgbaq == rgbaq) ? vu1_tile_tex0 : ~0ull;
+
+	for (uint32 y = Y0; y <= Y1; )
+	{
+		int line = (int)((y + VScroll) & 7u);
+		uint32 dy = 8u - (uint32)line;
+		if (y + dy - 1u > Y1)
+			dy = Y1 - y + 1u;
+
+		uint32 TilemapRow = (VScroll + y) >> 3;
+		uint32 row_off = (TilemapRow & 0x1fu) << 5;
+		const uint16 *b1 = ((TilemapRow & 0x20u) ? SC2 : SC0) + row_off;
+		const uint16 *b2 = ((TilemapRow & 0x20u) ? SC3 : SC1) + row_off;
+
+		for (int ci = 0; ci < ncols; ci++)
+		{
+			const OptCol &col = cols[ci];
+			uint32 ht = col.htile;
+			uint32 Tile = (ht > 31u) ? b2[ht & 0x1fu] : b1[ht];
+
+			uint32 n = (tile_base_idx + (Tile & 0x3ffu)) & 0x7ffu;
+			uint8 bf = buffered[n];
+			if (__builtin_expect(!bf, 0))
+				bf = bg_offset_convert4(buf, buffered, n, Tile & 0x3ffu);
+			if (bf != BLANK_TILE)
+			{
+				if (__builtin_expect(!valid[n], 0))
+				{
+					sp = lsp; vu1_count = lcnt;
+					tile_upload(a, n, &buf[n << 6]);
+					lsp = sp; lcnt = vu1_count; ltex0 = ~0ull;
+				}
+
+				unsigned q = (n + (n >> 6) + 1u) >> 6;
+				unsigned r = n - (q << 6) + q;
+				int tx = (int)(8u + (r << 3));
+				int ty = (int)(8u + (q << 3));
+				int l = col.l;
+				int w = col.w;
+				int hflip = (Tile & H_FLIP) != 0;
+				int vflip = (Tile & V_FLIP) != 0;
+				int u0_p = hflip ? (tx + 7 - l) : (tx + l);
+				int du = hflip ? -w : w;
+				int v0_p = vflip ? (ty + 7 - line) : (ty + line);
+				int dv = vflip ? -(int)dy : (int)dy;
+
+				int cbp = clut0 + ((int)(Tile >> 10) & 7);
+				u64 tex0 = base_tex0 | ((u64)cbp << 37);
+				if (__builtin_expect(tex0 != ltex0, 0))
+				{
+					sp = lsp; vu1_count = lcnt;
+					tile_emit_setup(tex0, rgbaq);
+					lsp = sp; lcnt = vu1_count; ltex0 = tex0;
+				}
+				unsigned z = (Tile & 0x2000u) ? Zh : Zl;
+				int x0_gs = col.x0_gs;
+				int dx_gs = col.x1_gs - x0_gs;
+				tiles_emitted++;
+				u64 lo = (u64)(u16)u0_p | ((u64)(u16)v0_p << 16) | ((u64)(u16)x0_gs << 32) | ((u64)(u16)y << 48);
+				u64 hi = (u64)(u16)du | ((u64)(u16)dv << 16) | ((u64)(u16)dx_gs << 32) | ((u64)(u16)z << 48);
+				sq_pair(lsp, lo, hi);
+				lsp += 2;
+				if (__builtin_expect(++lcnt == VU1_BATCH_MAX, 0))
+				{
+					sp = lsp; vu1_count = lcnt;
+					vu1_close();
+					lsp = sp; lcnt = 0; ltex0 = ~0ull;
+				}
+			}
+		}
+		y += dy;
 	}
 	sp = lsp;
 	vu1_count = lcnt;
@@ -2396,44 +2513,9 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 	const uint32 OffsetEnableMask = 0x2000u << bg;
 
 	const uint32 tile_base_idx = BG.TileAddress >> 5;
-	const Atlas &a = atlas[1]; /* 4bpp: cols == 63 */
-	const u64 base_tex0 = a.tex0;
-	uint8 * __restrict__ const buf = BG.Buffer;
-	uint8 * __restrict__ const buffered = BG.Buffered;
-	uint8 * __restrict__ const valid = a.valid;
 	const int xs = band_xscale;
-	const int clut0 = vram->clut[0] >> 6;
 
 	OptCol cols[36];
-
-	auto emit_tile4 = [&](uint32 Tile, int x0_gs, int x1_gs, int l, int w, int y, int line, int dy, u64 rgbaq)
-		__attribute__((always_inline)) {
-		uint32 n = (tile_base_idx + (Tile & 0x3ffu)) & 0x7ffu;
-		uint8 bf = buffered[n];
-		if (__builtin_expect(!bf, 0))
-			bf = bg_offset_convert4(buf, buffered, n, Tile & 0x3ffu);
-		if (bf == BLANK_TILE)
-			return;
-		if (__builtin_expect(!valid[n], 0))
-			tile_upload(a, n, &buf[n << 6]);
-
-		unsigned q = (n + (n >> 6) + 1u) >> 6;
-		unsigned r = n - (q << 6) + q;
-		int tx = (int)(8u + (r << 3));
-		int ty = (int)(8u + (q << 3));
-		int hflip = (Tile & H_FLIP) != 0;
-		int vflip = (Tile & V_FLIP) != 0;
-		int u0_p = hflip ? (tx + 7 - l) : (tx + l);
-		int du = hflip ? -w : w;
-		int v0_p = vflip ? (ty + 7 - line) : (ty + line);
-		int dv = vflip ? -dy : dy;
-
-		int cbp = clut0 + ((int)(Tile >> 10) & 7);
-		u64 tex0 = base_tex0 | ((u64)cbp << 37);
-		unsigned z = (Tile & 0x2000u) ? Zh : Zl;
-		ps2_gs_stats.tiles++;
-		tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0_gs, y, du, dv, x1_gs - x0_gs, z);
-	};
 
 	for (unsigned clip = 0; clip < clip_count; clip++)
 	{
@@ -2549,27 +2631,8 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 			if (!any_vopt)
 			{
 				/* All columns share VScroll (e.g. Star Fox BG0 viewport): scan row-major! */
-				for (uint32 y = Y0; y <= Y1; )
-				{
-					int line = (int)((y + VScroll) & 7u);
-					uint32 dy = 8u - (uint32)line;
-					if (y + dy - 1u > Y1)
-						dy = Y1 - y + 1u;
-
-					uint32 TilemapRow = (VScroll + y) >> 3;
-					uint32 row_off = (TilemapRow & 0x1fu) << 5;
-					const uint16 *b1 = ((TilemapRow & 0x20u) ? SC2 : SC0) + row_off;
-					const uint16 *b2 = ((TilemapRow & 0x20u) ? SC3 : SC1) + row_off;
-
-					for (int ci = 0; ci < ncols; ci++)
-					{
-						const OptCol &col = cols[ci];
-						uint32 ht = col.htile;
-						uint32 Tile = (ht > 31u) ? b2[ht & 0x1fu] : b1[ht];
-						emit_tile4(Tile, col.x0_gs, col.x1_gs, col.l, col.w, (int)y, line, (int)dy, rgbaq);
-					}
-					y += dy;
-				}
+				draw_bg_offset_flat_rows(cols, ncols, Y0, Y1, VScroll, SC0, SC1, SC2, SC3,
+				                         tile_base_idx, rgbaq, Zh, Zl);
 			}
 			else
 			{
