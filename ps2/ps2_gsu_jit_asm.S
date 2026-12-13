@@ -24,6 +24,7 @@
 #define OFF_R0             0x000
 #define OFF_R1             0x004
 #define OFF_R2             0x008
+#define OFF_R12            0x030
 #define OFF_R15            0x03C
 #define OFF_COLOR          0x040
 #define OFF_POR            0x044
@@ -399,7 +400,10 @@ ps2_gsu_plot_mode0:
 	jr	$ra
 	sh	$10, 0($11)
 
-/* Mode 1 & 2 (4bpp, 16 colors) */
+/* Mode 1 & 2 (4bpp, 16 colors) - branchless PLOT_DITHER & PLOT_TRANSPARENT.
+ * Matches fxinst.cpp fx_plot_4bit bit-for-bit: PLOT_TRANSPARENT tests the
+ * pre-dither low nibble (COLOR & 0x0F), then PLOT_DITHER selects high nibble
+ * when ((x ^ y) & 1) != 0. */
 	.globl ps2_gsu_plot_mode1
 	.align 4
 ps2_gsu_plot_mode1:
@@ -412,16 +416,22 @@ ps2_gsu_plot_mode1:
 	lw	$13, OFF_COLOR($s0)	/* COLOR */
 	andi	$8, $8, 0xFF		/* x */
 	sw	$10, OFF_R1($s0)	/* R1++ */
-	andi	$14, $12, 3		/* PLOT_TRANSPARENT | PLOT_DITHER */
-	lw	$11, OFF_SCREENHEIGHT($s0)
-	bne	$14, $zero, .Lp1_por_slow
-	andi	$15, $13, 0x0F		/* c = COLOR & 0x0F */
-	beq	$15, $zero, .Lplot_done
 	andi	$9, $9, 0xFF		/* y */
-	sltu	$at, $9, $11		/* y < vScreenHeight? (0-cycle stall) */
-	beq	$at, $zero, .Lplot_done
+	lw	$11, OFF_SCREENHEIGHT($s0)
+	andi	$15, $13, 0x0F		/* pre-dither low nibble */
+	sltu	$at, $9, $11		/* 1 iff y < vScreenHeight */
+	andi	$14, $12, 1		/* PLOT_TRANSPARENT */
+	or	$14, $14, $15		/* non-zero iff (POR & 1) || (COLOR & 0xF) */
+	movz	$14, $zero, $at		/* 0 if out of bounds or transparent */
+	beq	$14, $zero, .Lp1_done	/* single branch: zero back-to-back BTAC hazard! */
+	xor	$14, $8, $9		/* x ^ y */
+	sll	$15, $12, 1		/* (POR & 2) << 1 -> bit 2 */
+	sll	$14, $14, 2		/* ((x ^ y) & 1) << 2 -> bit 2 */
+	and	$14, $14, $15
+	andi	$14, $14, 4		/* 4 iff PLOT_DITHER && ((x^y)&1), else 0 */
+	srlv	$15, $13, $14		/* COLOR >> (0 or 4) */
+	andi	$15, $15, 0x0F		/* c = nibble 0..15 */
 	srl	$10, $9, 3		/* y >> 3 */
-.Lp1_addr:
 	/* Interleave Y-table, X-table, and 4-plane LUT loads for R5900 dual-issue */
 	srl	$14, $8, 3		/* x >> 3 */
 	sll	$10, $10, 2
@@ -453,28 +463,148 @@ ps2_gsu_plot_mode1:
 	sh	$10, 0($11)
 	jr	$ra
 	sh	$12, 16($11)
+.Lp1_done:
+	jr	$ra
+	nop
 
-.Lp1_por_slow:
-	andi	$9, $9, 0xFF
+/* Fast 8-pixel-cell Mode 1/2 (4bpp) span rasterizer for tight `LOOP ; PLOT`
+ * self-loops (R13 == start_pc, constant y/POR/COLOR).
+ * Placed in .text.unlikely so it doesn't shift hot .text objects after ps2_gsu_jit_asm.o.
+ * Inputs: $a0 = iter_cyc (2*f_cost + cost_plot), $a1 = 65536 / iter_cyc, $a2 = max_cyc.
+ * Updates R12, R1, $s1 (cycles_rem), $s2 (vSign), $s3 (vZero) exact to the cycle,
+ * leaving at least 1 final iteration (R12 >= 1) and cycles_rem >= max_cyc + 1. */
+	.section .text.unlikely,"ax",@progbits
+	.globl ps2_gsu_plot_span_mode1
+	.align 4
+ps2_gsu_plot_span_mode1:
+	lw	$8, OFF_R12($s0)	/* R12 */
+	subu	$9, $s1, $a2		/* cycles_rem - max_cyc */
+	andi	$10, $8, 0xFFFF
+	addiu	$9, $9, -1		/* room = cycles_rem - max_cyc - 1 */
+	addiu	$10, $10, -1		/* avail = (r12_u16 - 1) & 0xFFFF */
+	blez	$9, .Lspan_done
+	andi	$10, $10, 0xFFFF
+	beq	$10, $zero, .Lspan_done
+	multu	$9, $a1
+	mflo	$11
+	srl	$11, $11, 16		/* budget_iters = (room * recip16) >> 16 */
+	beq	$11, $zero, .Lspan_done
+	sltu	$at, $11, $10
+	movn	$10, $11, $at		/* k = min(avail, budget_iters) >= 1 */
+
+	multu	$10, $a0		/* k * iter_cyc */
+	subu	$8, $8, $10		/* new R12 = R12 - k */
+	lw	$12, OFF_R1($s0)	/* old R1 */
+	mflo	$11
+	sw	$8, OFF_R12($s0)
+	addu	$13, $12, $10		/* new R1 = old R1 + k */
+	move	$s2, $8			/* vSign = new R12 */
+	move	$s3, $8			/* vZero = new R12 */
+	subu	$s1, $s1, $11		/* cycles_rem -= k * iter_cyc */
+	sw	$13, OFF_R1($s0)
+
+	lw	$9, OFF_R2($s0)
+	lw	$11, OFF_SCREENHEIGHT($s0)
+	andi	$9, $9, 0xFF		/* y */
 	sltu	$at, $9, $11
-	beq	$at, $zero, .Lplot_done
-	andi	$14, $12, 1
-	bne	$14, $zero, .Lp1_col
-	andi	$15, $13, 0x0F
-	beq	$15, $zero, .Lplot_done
+	beq	$at, $zero, .Lspan_done
+	lw	$14, OFF_POR($s0)
+
+	lw	$15, OFF_COLOR($s0)
+	andi	$a0, $15, 0x0F		/* c0 = COLOR & 0xF (pre-dither) */
+	andi	$at, $14, 1		/* PLOT_TRANSPARENT */
+	or	$at, $at, $a0		/* skip entire span iff !(POR & 1) && !(COLOR & 0xF) */
+	beq	$at, $zero, .Lspan_done
+	andi	$at, $14, 2		/* PLOT_DITHER */
+
+	srl	$a1, $15, 4
+	andi	$a1, $a1, 0x0F		/* c1 = (COLOR >> 4) & 0xF */
+	movz	$a1, $a0, $at		/* if !dither, c1 = c0 */
+	andi	$at, $9, 1
+	beq	$at, $zero, .Lspan_noswap
 	nop
-.Lp1_col:
-	andi	$14, $12, 2
-	beq	$14, $zero, .Lp1_go
-	xor	$14, $8, $9
-	andi	$14, $14, 1
-	beq	$14, $zero, .Lp1_go
+	move	$at, $a0
+	move	$a0, $a1
+	move	$a1, $at
+.Lspan_noswap:
+	/* row_base ($v0) = GSU.apvScreen[y >> 3] + ((y & 7) << 1) */
+	srl	$11, $9, 3
+	sll	$11, $11, 2
+	addu	$11, $s0, $11
+	lw	$v0, OFF_APVSCREEN($11)
+	andi	$9, $9, 7
+	sll	$9, $9, 1
+	addu	$v0, $v0, $9
+
+	lui	$24, %hi(.Lgsu_plot_pmask4)
+	addiu	$24, $24, %lo(.Lgsu_plot_pmask4)
+	sll	$11, $a0, 2
+	addu	$11, $24, $11
+	lw	$a2, 0($11)		/* p_even */
+	sll	$11, $a1, 2
+	addu	$11, $24, $11
+	lw	$a3, 0($11)		/* p_odd */
+	lui	$24, 0xAAAA
+	ori	$24, $24, 0xAAAA
+	lui	$25, 0x5555
+	ori	$25, $25, 0x5555
+	and	$a2, $a2, $24
+	and	$a3, $a3, $25
+	or	$a2, $a2, $a3		/* cell32: even x in 0xAA, odd x in 0x55 */
+
+	andi	$12, $12, 0xFF		/* x = old_R1 & 0xFF */
+	srl	$a3, $a2, 16		/* cell_p23 */
+	andi	$a2, $a2, 0xFFFF	/* cell_p01 */
+
+.Lspan_loop:
+	andi	$9, $12, 7		/* x0 = x & 7 */
+	ori	$11, $zero, 8
+	subu	$11, $11, $9		/* 8 - x0 */
+	sltu	$at, $10, $11		/* rem < 8 - x0? */
+	movn	$11, $10, $at		/* cnt = min(rem, 8 - x0) */
+
+	srl	$13, $12, 3
+	sll	$13, $13, 2
+	addu	$13, $s0, $13
+	lw	$13, OFF_X($13)
+	addiu	$at, $11, -8
+	addu	$13, $v0, $13		/* a16 */
+	bne	$at, $zero, .Lspan_partial
 	nop
-	srl	$13, $13, 4
-.Lp1_go:
-	andi	$15, $13, 0x0F
-	b	.Lp1_addr
-	srl	$10, $9, 3
+	/* Full 8-pixel cell: 2 stores, zero loads/masks! */
+	sh	$a2, 0($13)
+	b	.Lspan_next
+	sh	$a3, 16($13)
+
+.Lspan_partial:
+	ori	$14, $zero, 0xFF00
+	srlv	$14, $14, $11
+	andi	$14, $14, 0xFF
+	srlv	$14, $14, $9		/* m8 */
+	sll	$15, $14, 8
+	or	$14, $14, $15		/* m16 = m8 | (m8 << 8) */
+	nor	$15, $14, $zero		/* ~m16 */
+	lhu	$24, 0($13)
+	lhu	$25, 16($13)
+	and	$24, $24, $15
+	and	$25, $25, $15
+	and	$at, $a2, $14
+	or	$24, $24, $at
+	and	$at, $a3, $14
+	or	$25, $25, $at
+	sh	$24, 0($13)
+	sh	$25, 16($13)
+
+.Lspan_next:
+	addu	$12, $12, $11
+	subu	$10, $10, $11
+	bne	$10, $zero, .Lspan_loop
+	andi	$12, $12, 0xFF
+.Lspan_done:
+	jr	$ra
+	nop
+
+	.text
 
 /* Mode 3 (8bpp, 256 colors) */
 	.globl ps2_gsu_plot_mode3

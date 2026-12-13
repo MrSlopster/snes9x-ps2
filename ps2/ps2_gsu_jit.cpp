@@ -81,6 +81,7 @@ void ps2_gsu_jit_link_tramp(void);
 void ps2_gsu_jit_link_tramp_chk(void);
 void ps2_gsu_plot_mode0(void);
 void ps2_gsu_plot_mode1(void);
+void ps2_gsu_plot_span_mode1(void);
 void ps2_gsu_plot_mode3(void);
 }
 
@@ -633,6 +634,16 @@ struct GsuCompileCtx
 	 * Caller MUST have already included (branch_cyc + f_cost + ds_extra_cycles(ds_op)) in max_cyc! */
 	void emit_checked_ds_chain(bool is_const_target, uint16_t const_target, uint8_t ds_op, int32_t branch_cyc)
 	{
+		if (!is_const_target && ds_op == 0x01 && cache_active)
+		{
+			/* Dynamic target with NOP delay slot (RET / JMP / TO R15; LDW):
+			 * jump straight to ps2_gsu_jit_chain_nop (zero jal/jr BTAC misses!). */
+			if (branch_cyc != 0)
+				e.addiu(R_S1, R_S1, -branch_cyc);
+			e.j((const void *)ps2_gsu_jit_chain_nop);
+			e.nop();
+			return;
+		}
 		bool need_chk = cache_active &&
 		                !(is_const_target && (const_target >> 4) >= (min_pc >> 4) && (const_target >> 4) <= (max_pc >> 4));
 		uint32_t *br_cold[2] = { NULL, NULL };
@@ -1870,6 +1881,22 @@ static __attribute__((noinline, cold)) const GsuJitEntry *gsu_compile_block(uint
 			}
 			c.touch_pc(fall_hot ? fall : (uint16_t)(c.pc + 1u));
 			c.add_cyc((int32_t)c.f_cost);
+
+			/* Fast 8-pixel-cell Mode 1/2 span path for tight `LOOP ; PLOT` self-loops! */
+			if (insns == 0 && ds_op == 0x4c && (c.mode == 1u || c.mode == 2u))
+			{
+				uint32_t iter_cyc = (c.f_cost << 1) + c.cost_plot;
+				uint32_t recip16 = 65536u / iter_cyc;
+				c.e.lw(R_T0, 13 * 4, R_S0);
+				c.e.andi(R_T0, R_T0, 0xFFFF);
+				c.e.li16(R_T1, c.start_pc);
+				uint32_t *br_nospan = c.e.bne(R_T0, R_T1);
+				c.e.li16(R_A0, (uint16_t)iter_cyc);
+				c.e.li16(R_A1, (uint16_t)recip16);
+				c.e.jal((const void *)ps2_gsu_plot_span_mode1);
+				c.e.li16(R_A2, (uint16_t)iter_cyc);
+				c.e.patch_br(br_nospan);
+			}
 
 			/* v = --reg[12]; sign = zero = v; */
 			c.e.lw(R_T0, 12 * 4, R_S0);
