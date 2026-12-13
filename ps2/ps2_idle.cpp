@@ -625,7 +625,7 @@ static inline bool hdma_is_pure_ppu(void)
 	return true;
 }
 
-static bool crossing_is_inert(int32 c, int32 *end)
+static bool crossing_is_inert(int32 c, int32 *end, uint8 &checked_hdma, bool &pure_hdma)
 {
 	int32 at = CPU.Cycles + c, next = CPU.NextEvent;
 	int which = CPU.WhichEvent;
@@ -640,7 +640,14 @@ static bool crossing_is_inert(int32 c, int32 *end)
 		case HC_HDMA_START_EVENT:
 			if (PPU.HDMA && CPU.V_Counter <= PPU.ScreenHeight)
 			{
-				if (SHADOW || !hdma_is_pure_ppu())
+				if (SHADOW)
+					return false;
+				if (PPU.HDMA != checked_hdma)
+				{
+					checked_hdma = PPU.HDMA;
+					pure_hdma = hdma_is_pure_ppu();
+				}
+				if (!pure_hdma)
 					return false;
 			}
 			which = HC_HCOUNTER_MAX_EVENT;
@@ -688,92 +695,8 @@ static bool crossing_is_inert(int32 c, int32 *end)
 	return true;
 }
 
-void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
+static __attribute__((noinline)) void idle_prove_loop(uint16 target, uint16 after_branch)
 {
-	if (!ps2_idle_enabled || Settings.SA1)
-		return;
-#ifdef ORACLE_IDLE_STATS
-	if (SHADOW && shadow_verify())
-		return;
-#endif
-
-	/* Anything pending that the main loop would act on: don't touch. */
-	if (CPU.NMIPending || CPU.IRQLine || CPU.IRQExternal || CPU.WaitingForInterrupt ||
-	    Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG) ||
-	    (Settings.SuperFX && (Memory.FillRAM[0x3031] & 0x80)))
-	{
-		S9xIdleLoopLive = 0;
-		return;
-	}
-
-	if (at_known_loop())
-	{
-		const int32 c = known.c;
-		for (;;)
-		{
-			int32 limit = CPU.NextEvent < Timings.NextIRQTimer ? CPU.NextEvent : Timings.NextIRQTimer;
-			/* Every skipped pass must end before the limit (events fire
-			 * at "cycles >= event"). This runs some 800 times a frame
-			 * and the R5900 takes 37 cycles to divide: multiply by the
-			 * reciprocal, rounded down - at worst one pass fewer is
-			 * skipped here, and it is taken below. */
-			int32 room = limit - CPU.Cycles - 1;
-			int32 k = room > 0 ? (int32)(((uint32)room * known.recip) >> 16) : 0;
-			if (k > 0 && SHADOW)
-			{
-				shadow_expect(k, c);
-				break;
-			}
-			if (k > 0)
-			{
-				ps2_idle_plain_skips++;
-				CPU.Cycles += k * c;
-				ps2_idle_skipped_cycles += (uint32)(k * c);
-				OpenBus = known.s.open_bus;
-			}
-
-			/* The next pass meets the event. H-events come ten to a
-			 * scanline, and most of them are nothing to the CPU: take
-			 * the pass and the events here and carry on, instead of
-			 * going back to the interpreter for one pass each time. The
-			 * loop's state is the same afterwards by the same argument
-			 * as for the passes above. */
-			int32 end;
-			if (!crossing_is_inert(c, &end))
-				break;
-			if (SHADOW)
-			{
-				shadow_expect_cross(end);
-				break;
-			}
-			ps2_idle_crossings++;
-			ps2_idle_skipped_cycles += (uint32)c;
-			CPU.Cycles += c;
-			OpenBus = known.s.open_bus;
-			int32 v_before = CPU.V_Counter;
-			while (CPU.Cycles >= CPU.NextEvent)
-				S9xDoHEventProcessing();
-			if (CPU.V_Counter != v_before || CPU.NMIPending || CPU.IRQLine || CPU.IRQExternal ||
-			    CPU.WaitingForInterrupt || Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG) ||
-			    (Settings.SuperFX && (Memory.FillRAM[0x3031] & 0x80)))
-				break;
-		}
-		/* (not a pass the proof below may measure from) */
-		S9xIdleLoopLive = 0;
-		return;
-	}
-
-	/* Most hits are loops whose registers change (counters): they only
-	 * leave their state behind for the next hit to compare with. This is
-	 * the hot path of the hook - thousands of hits per frame. */
-	if (!S9xIdleLoopLive || !at_state(last))
-	{
-		snapshot(last);
-		last_kind = 0;
-		S9xIdleLoopLive = 1;
-		return;
-	}
-
 	/* Two passes with the same registers: decode the body. */
 	LoopState now;
 	snapshot(now);
@@ -832,4 +755,141 @@ void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
 		memcpy(last_code, code, len);
 	}
 	S9xIdleLoopLive = (kind != LOOP_IMPURE) ? 1 : 0;
+}
+
+static __attribute__((noinline)) void idle_run_known(void)
+{
+	const int32 c = known.c;
+	uint8 checked_hdma = 0;
+	bool pure_hdma = true;
+	for (;;)
+	{
+		int32 limit = CPU.NextEvent < Timings.NextIRQTimer ? CPU.NextEvent : Timings.NextIRQTimer;
+		/* Every skipped pass must end before the limit (events fire
+		 * at "cycles >= event"). This runs some 800 times a frame
+		 * and the R5900 takes 37 cycles to divide: multiply by the
+		 * reciprocal, rounded down - at worst one pass fewer is
+		 * skipped here, and it is taken below. */
+		int32 room = limit - CPU.Cycles - 1;
+		int32 k = room > 0 ? (int32)(((uint32)room * known.recip) >> 16) : 0;
+		if (k > 0 && SHADOW)
+		{
+			shadow_expect(k, c);
+			break;
+		}
+		if (k > 0)
+		{
+			ps2_idle_plain_skips++;
+			CPU.Cycles += k * c;
+			ps2_idle_skipped_cycles += (uint32)(k * c);
+			OpenBus = known.s.open_bus;
+		}
+
+		/* The next pass meets the event. H-events come ten to a
+		 * scanline, and most of them are nothing to the CPU: take
+		 * the pass and the events here and carry on, instead of
+		 * going back to the interpreter for one pass each time. The
+		 * loop's state is the same afterwards by the same argument
+		 * as for the passes above. */
+		int32 end;
+		if (!crossing_is_inert(c, &end, checked_hdma, pure_hdma))
+			break;
+		if (SHADOW)
+		{
+			shadow_expect_cross(end);
+			break;
+		}
+		ps2_idle_crossings++;
+		ps2_idle_skipped_cycles += (uint32)c;
+		CPU.Cycles += c;
+		OpenBus = known.s.open_bus;
+		int32 v_before = CPU.V_Counter;
+		while (CPU.Cycles >= CPU.NextEvent)
+		{
+			int ev = CPU.WhichEvent;
+			if (ev == HC_WRAM_REFRESH_EVENT)
+			{
+				CPU.Cycles += SNES_WRAM_REFRESH_CYCLES;
+				if (!PPU.HDMA || CPU.V_Counter > PPU.ScreenHeight)
+				{
+					CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
+					CPU.NextEvent = Timings.H_Max;
+				}
+				else
+				{
+					CPU.WhichEvent = HC_HDMA_START_EVENT;
+					CPU.NextEvent = Timings.HDMAStart;
+				}
+			}
+			else if (ev == HC_HDMA_INIT_EVENT && CPU.V_Counter != 0)
+			{
+				if (CPU.V_Counter >= FIRST_VISIBLE_LINE && CPU.V_Counter <= SNES_HEIGHT_EXTENDED)
+				{
+					CPU.WhichEvent = HC_RENDER_EVENT;
+					CPU.NextEvent = Timings.RenderPos;
+				}
+				else
+				{
+					CPU.WhichEvent = HC_WRAM_REFRESH_EVENT;
+					CPU.NextEvent = Timings.WRAMRefreshPos;
+				}
+			}
+			else if (ev == HC_HBLANK_START_EVENT)
+			{
+				CPU.WhichEvent = HC_HDMA_START_EVENT;
+				CPU.NextEvent = Timings.HDMAStart;
+			}
+			else
+			{
+				S9xDoHEventProcessing();
+			}
+		}
+		if (CPU.V_Counter != v_before || CPU.NMIPending || CPU.IRQLine || CPU.IRQExternal ||
+		    CPU.WaitingForInterrupt || Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG) ||
+		    (Settings.SuperFX && (Memory.FillRAM[0x3031] & 0x80)))
+			break;
+	}
+#ifdef _MIPS_ARCH_R5900
+	*(int32 *)0x70001F10 = -100000;
+#endif
+	/* (not a pass the proof below may measure from) */
+	S9xIdleLoopLive = 0;
+}
+
+void S9xIdleLoopCheck(uint16 target, uint16 after_branch)
+{
+	if (!ps2_idle_enabled || Settings.SA1)
+		return;
+#ifdef ORACLE_IDLE_STATS
+	if (SHADOW && shadow_verify())
+		return;
+#endif
+
+	/* Anything pending that the main loop would act on: don't touch. */
+	if (CPU.NMIPending || CPU.IRQLine || CPU.IRQExternal || CPU.WaitingForInterrupt ||
+	    Timings.IRQFlagChanging || (CPU.Flags & SCAN_KEYS_FLAG) ||
+	    (Settings.SuperFX && (Memory.FillRAM[0x3031] & 0x80)))
+	{
+		S9xIdleLoopLive = 0;
+		return;
+	}
+
+	if (at_known_loop())
+	{
+		idle_run_known();
+		return;
+	}
+
+	/* Most hits are loops whose registers change (counters): they only
+	 * leave their state behind for the next hit to compare with. This is
+	 * the hot path of the hook - thousands of hits per frame. */
+	if (!S9xIdleLoopLive || !at_state(last))
+	{
+		snapshot(last);
+		last_kind = 0;
+		S9xIdleLoopLive = 1;
+		return;
+	}
+
+	idle_prove_loop(target, after_branch);
 }

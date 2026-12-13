@@ -2241,6 +2241,102 @@ static __attribute__((noinline)) bool8 draw_bg_offset_general(int bg, uint8 Zh, 
  * per column instead of 8x1 strips (Star Fox: ~19,900 -> ~2,500 tiles/frame).
  * Specializes 4bpp 8x8 (all Mode 2 BGs, e.g. Star Fox BG0/BG1) into a tight,
  * spill-free loop with row-major VRAM scans whenever V-OPT is inactive. */
+struct OptCol
+{
+	uint16 htile;
+	uint16 voff;
+	uint16 x0_gs;
+	uint16 x1_gs;
+	uint8 l;
+	uint8 w;
+};
+
+/* Separated noinline helper for per-column V-OPT (e.g. Star Fox BG1 rolling
+ * horizon) so GCC keeps atlas/buffered/valid/clut0/rgbaq in registers instead
+ * of spilling them to the stack on every tile. */
+static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
+	const OptCol * __restrict__ cols, int ncols, uint32 Y0, uint32 Y1,
+	const uint16 *SC0, const uint16 *SC1, const uint16 *SC2, const uint16 *SC3,
+	uint32 tile_base_idx, u64 rgbaq, uint8 Zh, uint8 Zl)
+{
+	const Atlas &a = atlas[1]; /* 4bpp: cols == 63 */
+	const u64 base_tex0 = a.tex0;
+	uint8 * __restrict__ const buf = BG.Buffer;
+	uint8 * __restrict__ const buffered = BG.Buffered;
+	uint8 * __restrict__ const valid = a.valid;
+	const int clut0 = vram->clut[0] >> 6;
+	uint32 tiles_emitted = 0;
+
+	for (int ci = 0; ci < ncols; ci++)
+	{
+		const OptCol &col = cols[ci];
+		uint32 ht = col.htile;
+		const uint16 *sc_lo = (ht > 31u) ? (SC1 + (ht & 0x1fu)) : (SC0 + ht);
+		const uint16 *sc_hi = (ht > 31u) ? (SC3 + (ht & 0x1fu)) : (SC2 + ht);
+		uint32 VOffset = col.voff;
+		int x0_gs = col.x0_gs;
+		int dx_gs = col.x1_gs - x0_gs;
+		int l = col.l;
+		int w = col.w;
+
+		for (uint32 y = Y0; y <= Y1; )
+		{
+			int line = (int)((y + VOffset) & 7u);
+			uint32 dy = 8u - (uint32)line;
+			if (y + dy - 1u > Y1)
+				dy = Y1 - y + 1u;
+
+			uint32 TilemapRow = (VOffset + y) >> 3;
+			const uint16 *base = (TilemapRow & 0x20u) ? sc_hi : sc_lo;
+			uint32 Tile = base[(TilemapRow & 0x1fu) << 5];
+
+			uint32 n = (tile_base_idx + (Tile & 0x3ffu)) & 0x7ffu;
+			uint8 bf = buffered[n];
+			if (__builtin_expect(!bf, 0))
+				bf = bg_offset_convert4(buf, buffered, n, Tile & 0x3ffu);
+			if (bf != BLANK_TILE)
+			{
+				if (__builtin_expect(!valid[n], 0))
+					tile_upload(a, n, &buf[n << 6]);
+
+				unsigned q = (n + (n >> 6) + 1u) >> 6;
+				unsigned r = n - (q << 6) + q;
+				int tx = (int)(8u + (r << 3));
+				int ty = (int)(8u + (q << 3));
+				int u0_p, du, v0_p, dv;
+				if (Tile & H_FLIP)
+				{
+					u0_p = tx + 7 - l;
+					du = -w;
+				}
+				else
+				{
+					u0_p = tx + l;
+					du = w;
+				}
+				if (Tile & V_FLIP)
+				{
+					v0_p = ty + 7 - line;
+					dv = -(int)dy;
+				}
+				else
+				{
+					v0_p = ty + line;
+					dv = (int)dy;
+				}
+
+				int cbp = clut0 + ((int)(Tile >> 10) & 7);
+				u64 tex0 = base_tex0 | ((u64)cbp << 37);
+				unsigned z = (Tile & 0x2000u) ? Zh : Zl;
+				tiles_emitted++;
+				tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0_gs, (int)y, du, dv, dx_gs, z);
+			}
+			y += dy;
+		}
+	}
+	ps2_gs_stats.tiles += tiles_emitted;
+}
+
 bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 {
 	if (!band_active || PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
@@ -2293,15 +2389,6 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 	const int xs = band_xscale;
 	const int clut0 = vram->clut[0] >> 6;
 
-	struct OptCol
-	{
-		uint16 htile;
-		uint16 voff;
-		uint16 x0_gs;
-		uint16 x1_gs;
-		uint8 l;
-		uint8 w;
-	};
 	OptCol cols[36];
 
 	auto emit_tile4 = [&](uint32 Tile, int x0_gs, int x1_gs, int l, int w, int y, int line, int dy, u64 rgbaq)
@@ -2487,32 +2574,8 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 			else
 			{
 				/* Per-column V-OPT (e.g. Star Fox BG1 rolling horizon) */
-				for (int ci = 0; ci < ncols; ci++)
-				{
-					const OptCol &col = cols[ci];
-					uint32 ht = col.htile;
-					const uint16 *sc_lo = (ht > 31u) ? (SC1 + (ht & 0x1fu)) : (SC0 + ht);
-					const uint16 *sc_hi = (ht > 31u) ? (SC3 + (ht & 0x1fu)) : (SC2 + ht);
-					uint32 VOffset = col.voff;
-					int x0_gs = col.x0_gs;
-					int x1_gs = col.x1_gs;
-					int l = col.l;
-					int w = col.w;
-
-					for (uint32 y = Y0; y <= Y1; )
-					{
-						int line = (int)((y + VOffset) & 7u);
-						uint32 dy = 8u - (uint32)line;
-						if (y + dy - 1u > Y1)
-							dy = Y1 - y + 1u;
-
-						uint32 TilemapRow = (VOffset + y) >> 3;
-						const uint16 *base = (TilemapRow & 0x20u) ? sc_hi : sc_lo;
-						uint32 Tile = base[(TilemapRow & 0x1fu) << 5];
-						emit_tile4(Tile, x0_gs, x1_gs, l, w, (int)y, line, (int)dy, rgbaq);
-						y += dy;
-					}
-				}
+				draw_bg_offset_vopt_cols(cols, ncols, Y0, Y1, SC0, SC1, SC2, SC3,
+				                         tile_base_idx, rgbaq, Zh, Zl);
 			}
 			Y0 = Y1 + 1u;
 		}
