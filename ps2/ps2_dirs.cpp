@@ -22,8 +22,14 @@
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
+
+extern "C" {
+#include <kernel.h>
+}
 
 #include "ps2_dirs.h"
 #include "snes9x.h"
@@ -164,8 +170,12 @@ static std::string rom_folder(void)
 	return slash != std::string::npos ? Memory.ROMFilename.substr(0, slash) : std::string(rom_base_dir);
 }
 
+static bool sram_last_saved_valid = false;
+
 void ps2_dirs_rom_loaded(void)
 {
+	ps2_sram_flush();
+	sram_last_saved_valid = false;
 	std::string folder = rom_folder();
 	save_dir = dir_writable(folder.c_str()) ? folder : std::string();
 	printf("saves for this ROM: %s\n", ps2_save_dir());
@@ -259,6 +269,7 @@ static bool sram_write(const std::string &path, int size)
 
 bool ps2_sram_save(int *err)
 {
+	ps2_sram_flush();
 	*err = 0;
 	int size = sram_bytes();
 	std::string path = S9xGetFilename(".srm", SRAM_DIR), spare = sram_spare(path);
@@ -280,7 +291,10 @@ bool ps2_sram_save(int *err)
 
 	remove(path.c_str());
 	if (rename(spare.c_str(), path.c_str()) == 0 && file_size(path) == size)
+	{
+		ps2_sram_mark_clean();
 		return true;
+	}
 
 	/* No rename on this device: write in place. The spare stays until
 	 * that has worked, and is what gets loaded if it has not. */
@@ -291,7 +305,223 @@ bool ps2_sram_save(int *err)
 		return false;
 	}
 	remove(spare.c_str());
+	ps2_sram_mark_clean();
 	return true;
+}
+
+/* ---- background SRAM autosave thread -------------------------------- */
+
+#define SRAM_ASYNC_MAX 0x40000
+
+static uint8 sram_snap[SRAM_ASYNC_MAX];
+static uint8 sram_last_saved[SRAM_ASYNC_MAX];
+static int sram_last_saved_size = 0;
+
+static char sram_async_path[512];
+static char sram_async_spare[512];
+static int sram_async_size = 0;
+
+static volatile int sram_busy = 0;
+static volatile int sram_done_flag = 0;
+static volatile int sram_done_err = 0;
+static int sram_start_sema = -1;
+static int sram_tid = -1;
+static int sram_prio = 1;
+static unsigned char sram_stack[16 * 1024] __attribute__((aligned(16)));
+
+static bool sram_write_raw(const char *path, const uint8 *data, int size)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (fd < 0)
+		return false;
+	int off = 0;
+	while (off < size)
+	{
+		int n = write(fd, data + off, size - off);
+		if (n <= 0)
+		{
+			close(fd);
+			return false;
+		}
+		off += n;
+	}
+	if (close(fd) != 0)
+		return false;
+
+	fd = open(path, O_RDONLY, 0);
+	if (fd < 0)
+		return false;
+	uint8 buf[1024];
+	bool same = true;
+	for (int pos = 0; pos < size && same; pos += (int)sizeof(buf))
+	{
+		int want = size - pos < (int)sizeof(buf) ? size - pos : (int)sizeof(buf);
+		int got = 0;
+		while (got < want)
+		{
+			int n = read(fd, buf + got, want - got);
+			if (n <= 0)
+			{
+				same = false;
+				break;
+			}
+			got += n;
+		}
+		if (same && memcmp(buf, data + pos, want) != 0)
+			same = false;
+	}
+	close(fd);
+	return same;
+}
+
+static void sram_bg_thread(void *)
+{
+	for (;;)
+	{
+		WaitSema(sram_start_sema);
+		int err = 0;
+		bool ok = false;
+		if (!sram_write_raw(sram_async_spare, sram_snap, sram_async_size))
+		{
+			err = EIO;
+			remove(sram_async_spare);
+		}
+		else
+		{
+			remove(sram_async_path);
+			struct stat st;
+			if (rename(sram_async_spare, sram_async_path) == 0 &&
+			    stat(sram_async_path, &st) == 0 && (int)st.st_size == sram_async_size)
+			{
+				ok = true;
+			}
+			else if (sram_write_raw(sram_async_path, sram_snap, sram_async_size))
+			{
+				remove(sram_async_spare);
+				ok = true;
+			}
+			else
+			{
+				err = EIO;
+			}
+		}
+		if (ok)
+		{
+			memcpy(sram_last_saved, sram_snap, sram_async_size);
+			sram_last_saved_size = sram_async_size;
+			sram_last_saved_valid = true;
+		}
+		sram_done_err = ok ? 0 : err;
+		sram_done_flag = 1;
+		sram_busy = 0;
+	}
+}
+
+static bool sram_bg_init(void)
+{
+	if (sram_tid >= 0)
+		return true;
+	ee_thread_status_t st;
+	if (ReferThreadStatus(GetThreadId(), &st) >= 0)
+		sram_prio = st.current_priority;
+	ee_sema_t sem;
+	memset(&sem, 0, sizeof(sem));
+	sem.init_count = 0;
+	sem.max_count = 1;
+	sram_start_sema = CreateSema(&sem);
+	if (sram_start_sema < 0)
+		return false;
+	extern void *_gp;
+	ee_thread_t th;
+	memset(&th, 0, sizeof(th));
+	th.func = (void *)sram_bg_thread;
+	th.stack = sram_stack;
+	th.stack_size = sizeof(sram_stack);
+	th.gp_reg = &_gp;
+	th.initial_priority = sram_prio;
+	sram_tid = CreateThread(&th);
+	if (sram_tid < 0)
+		return false;
+	StartThread(sram_tid, NULL);
+	return true;
+}
+
+void ps2_sram_mark_clean(void)
+{
+	int size = sram_bytes();
+	if (size > 0 && size <= SRAM_ASYNC_MAX)
+	{
+		memcpy(sram_last_saved, Memory.SRAM, size);
+		sram_last_saved_size = size;
+		sram_last_saved_valid = true;
+	}
+	else
+	{
+		sram_last_saved_valid = false;
+	}
+}
+
+bool ps2_sram_save_async(void)
+{
+	int size = sram_bytes();
+	if (size <= 0 || size > SRAM_ASYNC_MAX || (Multi.cartType && Multi.sramSizeB))
+	{
+		int err;
+		ps2_sram_save(&err);
+		return false;
+	}
+	if (sram_last_saved_valid && sram_last_saved_size == size &&
+	    memcmp(Memory.SRAM, sram_last_saved, size) == 0)
+		return false;
+	if (sram_busy)
+	{
+		/* Retry once the in-flight USB/MC write completes. */
+		CPU.SRAMModified = TRUE;
+		CPU.AutoSaveTimer = Settings.AutoSaveDelay;
+		return false;
+	}
+	if (!sram_bg_init())
+	{
+		int err;
+		ps2_sram_save(&err);
+		return false;
+	}
+	std::string path = S9xGetFilename(".srm", SRAM_DIR), spare = sram_spare(path);
+	if (path.size() >= sizeof(sram_async_path) || spare.size() >= sizeof(sram_async_spare))
+	{
+		int err;
+		ps2_sram_save(&err);
+		return false;
+	}
+	memcpy(sram_snap, Memory.SRAM, size);
+	sram_async_size = size;
+	strcpy(sram_async_path, path.c_str());
+	strcpy(sram_async_spare, spare.c_str());
+	sram_done_flag = 0;
+	sram_busy = 1;
+	SignalSema(sram_start_sema);
+	RotateThreadReadyQueue(sram_prio);
+	return true;
+}
+
+int ps2_sram_poll(int *err)
+{
+	if (sram_busy)
+		RotateThreadReadyQueue(sram_prio);
+	if (sram_done_flag)
+	{
+		sram_done_flag = 0;
+		if (err)
+			*err = sram_done_err;
+		return 1;
+	}
+	return 0;
+}
+
+void ps2_sram_flush(void)
+{
+	while (sram_busy)
+		RotateThreadReadyQueue(sram_prio);
 }
 
 static const char *rom_exts[] = { ".sfc", ".smc", ".zip", ".jma", ".bin", ".fig", ".swc", NULL };

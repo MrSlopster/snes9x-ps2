@@ -298,24 +298,13 @@ void ps2_log_storage(const char *what, int err);
 void S9xAutoSaveSRAM(void)
 {
 	/* Called from RenderLine once per Settings.AutoSaveDelay frames when
-	 * SRAM was modified. */
-	std::string path = S9xGetFilename(".srm", SRAM_DIR);
-	std::string line = "SRAM autosave: " + path;
-	printf("%s\n", line.c_str());
-	ps2_net_log(line.c_str());
-	PS2_STAGE("SRAM autosave (file write)");
-	int err;
-	bool ok = ps2_sram_save(&err);
-	PS2_STAGE("SRAM autosave done");
-	if (ok)
+	 * SRAM was modified. Runs asynchronously on a background EE thread so
+	 * slow USB 1.1 FatFs / MC writes never stall emulation. */
+	if (ps2_sram_save_async())
 	{
-		printf("SRAM autosave: written\n");
-		ps2_net_log("SRAM autosave: written");
-	}
-	else
-	{
-		ps2_log_storage("SRAM autosave FAILED", err);
-		S9xSetInfoString("SAVE FAILED - game progress is not being saved");
+		std::string line = "SRAM autosave (async): " + S9xGetFilename(".srm", SRAM_DIR);
+		printf("%s\n", line.c_str());
+		ps2_net_log(line.c_str());
 	}
 }
 
@@ -654,6 +643,7 @@ int main(int argc, char **argv)
 		ps2_config_add_recent(rom_path);
 		ps2_config_save();
 		Memory.LoadSRAM(ps2_sram_load_path().c_str());
+		ps2_sram_mark_clean();
 	}
 
 	/* Stays on screen until the first emulated frame replaces it: if it
@@ -685,6 +675,7 @@ int main(int argc, char **argv)
 		{
 			ps2_watchdog_arm(false);
 			ps2_sound_pause();
+			ps2_sram_flush();
 			int action = ps2_menu_pause();
 			ps2_renderer_apply();
 			ps2_sound_resume();
@@ -704,6 +695,20 @@ int main(int argc, char **argv)
 		ps2_spu_frame();
 		PS2_STAGE("profiler");
 		ps2_prof_frame();
+		int sram_err = 0;
+		if (ps2_sram_poll(&sram_err))
+		{
+			if (sram_err == 0)
+			{
+				printf("SRAM autosave: written\n");
+				ps2_net_log("SRAM autosave: written");
+			}
+			else
+			{
+				ps2_log_storage("SRAM autosave FAILED", sram_err);
+				S9xSetInfoString("SAVE FAILED - game progress is not being saved");
+			}
+		}
 		ps2_watchdog_kick();
 
 		if (ps2_bench_frames > 0 && (int)IPPU.TotalEmulatedFrames >= ps2_bench_frames)

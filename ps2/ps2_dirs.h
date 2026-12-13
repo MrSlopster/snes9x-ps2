@@ -25,6 +25,15 @@ std::string ps2_sram_load_path(void);
 /* Write the battery save; the old one stays valid until the new one is
  * complete. False (with errno in *err) if it could not be written. */
 bool ps2_sram_save(int *err);
+/* Asynchronous battery save for S9xAutoSaveSRAM(): snapshots SRAM and writes
+ * on a background EE thread so USB/MC I/O never stalls emulation. */
+void ps2_sram_mark_clean(void);
+bool ps2_sram_save_async(void);
+/* Yield to the background saver when active; returns 1 once a save finishes
+ * (with *err == 0 on success, else errno), 0 otherwise. */
+int ps2_sram_poll(int *err);
+/* Wait for any in-flight background SRAM save to finish. */
+void ps2_sram_flush(void);
 
 /* Search the roms dir for a loadable ROM in priority order; NULL when none. */
 const char *ps2_find_rom(void);

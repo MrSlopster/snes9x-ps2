@@ -22,6 +22,9 @@ static volatile unsigned stall_epc = 0;
 static volatile unsigned extra_epc[6];
 static volatile unsigned extra_n = 0;
 static volatile unsigned reports = 0;
+/* Brief stall (>250 ms) telemetry, printed on recovery in ps2_watchdog_kick(). */
+static volatile unsigned brief_epc[3];
+static const char *volatile brief_stage = NULL;
 static int sema = -1;
 /* The thread being watched and the priority it normally runs at. */
 static int main_tid = -1, main_prio = -1;
@@ -29,7 +32,16 @@ static unsigned char stack[16 * 1024] __attribute__((aligned(16)));
 
 void ps2_watchdog_kick(void)
 {
+	unsigned n = since_kick;
 	since_kick = 0;
+	if (__builtin_expect(n >= 15, 0))
+	{
+		char line[160];
+		snprintf(line, sizeof(line), "STALL %u vblanks (~%ums): stage \"%s\" pcs %08x %08x %08x", n,
+			 n * 17u, brief_stage ? brief_stage : "?", brief_epc[0], brief_epc[1], brief_epc[2]);
+		printf("%s\n", line);
+		ps2_net_log(line);
+	}
 }
 
 void ps2_watchdog_arm(bool on)
@@ -47,6 +59,17 @@ void ps2_watchdog_vblank(void)
 	unsigned n = ++since_kick;
 	unsigned epc;
 	__asm__ volatile("mfc0 %0, $14" : "=r"(epc));
+	if (n == 15)
+	{
+		brief_epc[0] = epc;
+		brief_epc[1] = 0;
+		brief_epc[2] = 0;
+		brief_stage = ps2_stage;
+	}
+	else if (n == 30)
+		brief_epc[1] = epc;
+	else if (n == 45)
+		brief_epc[2] = epc;
 	if (n >= STALL_VBLANKS - 6 && n < STALL_VBLANKS)
 		extra_epc[n - (STALL_VBLANKS - 6)] = epc, extra_n = n - (STALL_VBLANKS - 6) + 1;
 	if (n == STALL_VBLANKS || (n > STALL_VBLANKS && n % (STALL_VBLANKS * 2) == 0))
