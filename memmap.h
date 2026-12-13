@@ -30,7 +30,26 @@ static inline void S9xJitCheckWRAMWrite(uint32_t addr24)
 	{
 		uint32_t page = (addr24 >> 10) & 0x7Fu;
 		if (__builtin_expect(((const uint8_t *)0x70001F40u)[page] != 0, 0))
-			ps2_jit_wram_write_hit(page);
+		{
+			if (page < 8u)
+			{
+				uint32_t a13 = addr24 & 0x1FFFu;
+				if ((((const uint8_t *)0x70001F20u)[a13 >> 8] >> ((a13 >> 5) & 7u)) & 1u)
+					ps2_jit_wram_write_hit(page);
+			}
+			else
+				ps2_jit_wram_write_hit(page);
+		}
+	}
+	else if (__builtin_expect(*(const uint8_t *)0x70001F14u != 0, 0))
+	{
+		if ((addr24 & 0x40E000u) == 0u)
+		{
+			uint32_t a13 = addr24 & 0x1FFFu;
+			uint8_t m = ((const uint8_t *)0x70001F20u)[a13 >> 8];
+			if (__builtin_expect(((m >> ((a13 >> 5) & 7u)) & 1u) != 0, 0))
+				ps2_jit_wram_write_hit(a13 >> 10);
+		}
 	}
 }
 static inline void S9xJitCheckWRAMWrite16(uint32_t addr24)
@@ -41,7 +60,35 @@ static inline void S9xJitCheckWRAMWrite16(uint32_t addr24)
 		uint32_t p1 = ((addr24 + 1u) >> 10) & 0x7Fu;
 		const uint8_t *wcode = (const uint8_t *)0x70001F40u;
 		if (__builtin_expect((wcode[p0] | wcode[p1]) != 0, 0))
-			ps2_jit_wram_write_hit_addr16(addr24);
+		{
+			if (p0 < 8u)
+			{
+				uint32_t a0 = addr24 & 0x1FFFu;
+				const uint8_t *lwcode = (const uint8_t *)0x70001F20u;
+				uint32_t hit = (lwcode[a0 >> 8] >> ((a0 >> 5) & 7u)) & 1u;
+				if (a0 < 0x1FFFu)
+					hit |= (lwcode[(a0 + 1u) >> 8] >> (((a0 + 1u) >> 5) & 7u)) & 1u;
+				else if (wcode[8] != 0)
+					hit = 1u;
+				if (hit)
+					ps2_jit_wram_write_hit_addr16(addr24);
+			}
+			else
+				ps2_jit_wram_write_hit_addr16(addr24);
+		}
+	}
+	else if (__builtin_expect(*(const uint8_t *)0x70001F14u != 0, 0))
+	{
+		if ((addr24 & 0x40E000u) == 0u)
+		{
+			uint32_t a0 = addr24 & 0x1FFFu;
+			uint32_t a1 = (addr24 + 1u) & 0x1FFFu;
+			const uint8_t *lwcode = (const uint8_t *)0x70001F20u;
+			uint32_t hit = ((lwcode[a0 >> 8] >> ((a0 >> 5) & 7u)) |
+			                (lwcode[a1 >> 8] >> ((a1 >> 5) & 7u))) & 1u;
+			if (__builtin_expect(hit != 0, 0))
+				ps2_jit_wram_write_hit_addr16(a0);
+		}
 	}
 }
 #elif defined(_EE)

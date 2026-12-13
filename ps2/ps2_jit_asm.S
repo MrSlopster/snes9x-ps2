@@ -30,6 +30,7 @@
 #define SPR_WMAP_OFF    0x1F08
 #define SPR_HASH_OFF    0x1F0C
 #define SPR_SKIP_OFF    0x1F10
+#define SPR_LWCODE_OFF  0x1F20
 #define SPR_WCODE_OFF   0x1F40
 #define SPR_WRAM_OFF    0x2000
 
@@ -454,6 +455,40 @@ ps2_jit_mem_w8:
 	jr	$ra
 	addiu	$s0, $s0, 8		/* SLOW_ONE_CYCLE */
 
+/* Low-WRAM-guarded variant used only when low_wram_code_armed is true. */
+	.globl ps2_jit_mem_w8_lw
+	.align 4
+ps2_jit_mem_w8_lw:
+	lui	$8, 0x0040
+	ori	$8, $8, 0xE000
+	and	$8, $a0, $8
+	bnez	$8, .Lw8_map
+	andi	$9, $a0, 0x1FFF
+	addu	$10, $s6, $9
+	sb	$a1, SPR_WRAM_OFF($10)
+	srl	$8, $9, 8
+	addu	$8, $s6, $8
+	lbu	$8, SPR_LWCODE_OFF($8)
+	bnez	$8, .Lw8_smc_lo
+	addiu	$s0, $s0, 8		/* SLOW_ONE_CYCLE */
+	jr	$ra
+	nop
+.Lw8_smc_lo:
+	srl	$10, $9, 5
+	andi	$10, $10, 7
+	srlv	$8, $8, $10
+	andi	$8, $8, 1
+	beqz	$8, .Lw8_smc_lo_ret
+	nop
+	sh	$a2, 0x0010($s6)
+	jal	ps2_jit_wram_write_hit
+	srl	$a0, $9, 10
+	j	ps2_jit_exit
+	nop
+.Lw8_smc_lo_ret:
+	jr	$ra
+	nop
+
 .Lw8_map:
 	srl	$8, $a0, 12
 	andi	$8, $8, 0xFFF
@@ -483,6 +518,15 @@ ps2_jit_mem_w8:
 	jr	$ra
 	addu	$s0, $s0, $10
 .Lw8_smc:
+	srl	$8, $a0, 13
+	addiu	$8, $8, -0x3F0
+	bnez	$8, .Lw8_smc_hi
+	andi	$9, $a0, 0x1FFF
+	srl	$8, $9, 8
+	addu	$8, $s6, $8
+	b	.Lw8_smc_lo
+	lbu	$8, SPR_LWCODE_OFF($8)
+.Lw8_smc_hi:
 	sh	$a2, 0x0010($s6)
 	srl	$a0, $a0, 10
 	jal	ps2_jit_wram_write_hit
@@ -532,6 +576,60 @@ ps2_jit_mem_w16:
 	jr	$ra
 	addiu	$s0, $s0, 16		/* SLOW_ONE_CYCLE * 2 */
 
+/* Low-WRAM-guarded variant used only when low_wram_code_armed is true. */
+	.globl ps2_jit_mem_w16_lw
+	.align 4
+ps2_jit_mem_w16_lw:
+	lui	$8, 0x0040
+	ori	$8, $8, 0xE000
+	and	$8, $a0, $8
+	bnez	$8, .Lw16_map
+	andi	$9, $a0, 0x1FFF
+	sltiu	$at, $9, 0x1FFF
+	beqz	$at, .Lw16_map
+	addu	$10, $s6, $9
+	sb	$a1, SPR_WRAM_OFF($10)
+	srl	$8, $a1, 8
+	sb	$8, (SPR_WRAM_OFF + 1)($10)
+	srl	$8, $9, 8
+	addu	$8, $s6, $8
+	lbu	$8, SPR_LWCODE_OFF($8)
+	addiu	$10, $9, 1
+	srl	$10, $10, 8
+	addu	$10, $s6, $10
+	lbu	$11, SPR_LWCODE_OFF($10)
+	or	$8, $8, $11
+	bnez	$8, .Lw16_smc_lo
+	addiu	$s0, $s0, 16		/* SLOW_ONE_CYCLE * 2 */
+	jr	$ra
+	nop
+.Lw16_smc_lo:
+	srl	$8, $9, 8
+	addu	$8, $s6, $8
+	lbu	$8, SPR_LWCODE_OFF($8)
+	srl	$10, $9, 5
+	andi	$10, $10, 7
+	srlv	$8, $8, $10
+	addiu	$11, $9, 1
+	srl	$10, $11, 8
+	addu	$10, $s6, $10
+	lbu	$10, SPR_LWCODE_OFF($10)
+	srl	$11, $11, 5
+	andi	$11, $11, 7
+	srlv	$10, $10, $11
+	or	$8, $8, $10
+	andi	$8, $8, 1
+	beqz	$8, .Lw16_smc_lo_ret
+	nop
+	sh	$a2, 0x0010($s6)
+	jal	ps2_jit_wram_write_hit_addr16
+	move	$a0, $9
+	j	ps2_jit_exit
+	nop
+.Lw16_smc_lo_ret:
+	jr	$ra
+	nop
+
 .Lw16_map:
 	andi	$11, $a0, 0x0FFF
 	li	$10, 0x0FFF
@@ -575,6 +673,10 @@ ps2_jit_mem_w16:
 	jr	$ra
 	addu	$s0, $s0, $10
 .Lw16_smc:
+	srl	$8, $a0, 13
+	addiu	$8, $8, -0x3F0
+	beqz	$8, .Lw16_smc_lo
+	andi	$9, $a0, 0x1FFF
 	sh	$a2, 0x0010($s6)
 	jal	ps2_jit_wram_write_hit_addr16
 	nop

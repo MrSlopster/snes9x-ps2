@@ -42,6 +42,8 @@ extern bool S9xIdleLoopBlocksJit(uint32 pbpc);
 #define SPR_WMAP_PTR  0x1F08
 #define SPR_HASH_PTR  0x1F0C
 #define SPR_JIT_SKIP  0x1F10
+#define SPR_LOW_ARMED 0x1F14 /* 1 B: non-zero iff any bit in SPR_LOW_WCODE is set */
+#define SPR_LOW_WCODE 0x1F20 /* 32 B: 256-bit (32 B) Low-WRAM code-page guard bitmap */
 #define SPR_WRAM_CODE 0x1F40 /* 128 B: 1 KB WRAM code-page guard table ($7E:0000-$7F:FFFF) */
 #define SPR_WRAM      0x2000
 
@@ -83,7 +85,9 @@ void ps2_jit_exit_pcw_lim(void);
 void ps2_jit_mem_r8(void);
 void ps2_jit_mem_r16(void);
 void ps2_jit_mem_w8(void);
+void ps2_jit_mem_w8_lw(void);
 void ps2_jit_mem_w16(void);
+void ps2_jit_mem_w16_lw(void);
 }
 
 /* C++ I/O bridges called only when Memory.Map/WriteMap < MAP_LAST (or wrap). */
@@ -205,6 +209,12 @@ static const JitEntry *jit_insert(uint32 tag, void *code, int32 max_cyc)
 
 static uint8 wram_page_hits[128];
 static uint8 wram_block_quarantined[32];
+static bool low_wram_code_armed = false;
+
+static inline bool jit_is_low_wram_blk(uint32 blk)
+{
+	return (blk & 0x40Eu) == 0u || blk == 0x7E0u || blk == 0x7E1u;
+}
 
 static inline bool jit_block_compilable(uint32 b)
 {
@@ -223,16 +233,27 @@ static void jit_rebuild_rom_bitmap(void)
 			if (Memory.BlockIsROM[b])
 				rom_bits[b >> 5] |= (1u << (b & 31));
 		}
-		/* Upper WRAM ($7E:2000-$7F:FFFF, blocks 0x7E2..0x7FF): safe to JIT
-		 * with zero overhead on Low-WRAM Scratchpad DP/stack stores because
-		 * every write to $7E:2000-$7F:FFFF goes through S9xSetByte/Word,
-		 * REGISTER_2180, or ps2_jit_mem_w8/w16 which check SPR_WRAM_CODE. */
-		for (uint32 k = 2; k < 32; k++)
+		/* WRAM ($7E:0000-$7F:FFFF and Low-WRAM mirrors $00-$3F/$80-$BF:$0000-$1FFF):
+		 * page 0 ($0000-$03FF, DP + stack) is never compiled so DP stores stay
+		 * zero-overhead; pages 1..127 ($0400-$1FFFF) are guarded via SPR_WRAM_CODE. */
+		for (uint32 k = 0; k < 32; k++)
 		{
 			uint32 b = 0x7E0u + k;
 			if (!wram_block_quarantined[k] && Memory.BlockIsRAM[b] &&
 			    Memory.Map[b] >= (uint8 *)CMemory::MAP_LAST)
 				rom_bits[b >> 5] |= (1u << (b & 31));
+		}
+		for (uint32 bank = 0; bank < 0x100u; bank++)
+		{
+			if (bank & 0x40u)
+				continue;
+			for (uint32 k = 0; k < 2u; k++)
+			{
+				uint32 b = (bank << 4) | k;
+				if (!wram_block_quarantined[k] && Memory.BlockIsRAM[b] &&
+				    Memory.Map[b] >= (uint8 *)CMemory::MAP_LAST)
+					rom_bits[b >> 5] |= (1u << (b & 31));
+			}
 		}
 	}
 }
@@ -280,7 +301,9 @@ void ps2_jit_init(void)
 	{
 		jit_ready = false;
 		memset((void *)(0x70000000u + SPR_ROM_BITS), 0, 512);
-		memset((void *)(0x70000000u + SPR_WRAM_CODE), 0, 128);
+		*(uint8 *)(0x70000000u + SPR_LOW_ARMED) = 0;
+		memset((void *)(0x70000000u + SPR_LOW_WCODE), 0, 32);
+	memset((void *)(0x70000000u + SPR_WRAM_CODE), 0, 128);
 		return;
 	}
 	*(void **)(0x70000000u + SPR_MAP_PTR) = (void *)&Memory.Map[0];
@@ -295,6 +318,8 @@ void ps2_jit_reset(void)
 	jit_rebuild_rom_bitmap();
 	*(int32 *)(0x70000000u + SPR_JIT_SKIP) = -100000;
 	memset((void *)(0x70000000u + SPR_L0_CACHE), 0, JIT_L0_ENTRIES * sizeof(JitEntry));
+	*(uint8 *)(0x70000000u + SPR_LOW_ARMED) = 0;
+	memset((void *)(0x70000000u + SPR_LOW_WCODE), 0, 32);
 	memset((void *)(0x70000000u + SPR_WRAM_CODE), 0, 128);
 	if (!jit_ready)
 		return;
@@ -312,6 +337,7 @@ void ps2_jit_full_reset(void)
 {
 	memset(wram_page_hits, 0, sizeof(wram_page_hits));
 	memset(wram_block_quarantined, 0, sizeof(wram_block_quarantined));
+	low_wram_code_armed = false;
 	ps2_gsu_jit_reset();
 	ps2_sa1_jit_reset();
 	ps2_jit_reset();
@@ -395,6 +421,7 @@ struct Emit
 	inline void sltu(int d, int s, int t) { rtype(s, t, d, 0, 0x2B); }
 	inline void sll(int d, int t, int sa) { rtype(0, t, d, sa, 0x00); }
 	inline void srl(int d, int t, int sa) { rtype(0, t, d, sa, 0x02); }
+	inline void srlv(int d, int t, int s) { rtype(s, t, d, 0, 0x06); }
 	inline void move(int d, int s) { or_(d, s, R_ZERO); }
 
 	inline void addiu(int t, int s, int imm) { itype(0x09, s, t, imm); }
@@ -793,7 +820,7 @@ struct JitCtx
 	{
 		flush_cyc();
 		max_cyc += 12;
-		e.jal((const void *)ps2_jit_mem_w8);
+		e.jal(low_wram_code_armed ? (const void *)ps2_jit_mem_w8_lw : (const void *)ps2_jit_mem_w8);
 		e.li16(R_A2, next_pc);
 	}
 
@@ -802,7 +829,7 @@ struct JitCtx
 		flush_cyc();
 		max_cyc += 24;
 		e.li16(R_A2, next_pc);
-		e.jal((const void *)ps2_jit_mem_w16);
+		e.jal(low_wram_code_armed ? (const void *)ps2_jit_mem_w16_lw : (const void *)ps2_jit_mem_w16);
 		e.li16(R_A3, (uint32)wrap_order);
 	}
 
@@ -906,7 +933,7 @@ struct JitCtx
 			pending_cyc += cyc;
 			max_cyc += cyc;
 			wrap_out = WRAP_BANK;
-			if (d_zero)
+			if (d_zero && (!low_wram_code_armed || (acc & 2) == 0 || dp != 0xFF))
 			{
 				mk = MK_SPR_CONST;
 				spr_off = dp;
@@ -929,7 +956,7 @@ struct JitCtx
 			pending_cyc += cyc;
 			max_cyc += cyc;
 			wrap_out = WRAP_BANK;
-			if (d_zero && x8)
+			if (d_zero && x8 && (!low_wram_code_armed || (acc & 2) == 0))
 			{
 				mk = (am == AM_DPX) ? MK_SPR_X : MK_SPR_Y;
 				spr_off = dp;
@@ -1022,7 +1049,8 @@ struct JitCtx
 			pc += 3;
 			pending_cyc += mem_speed * 3;
 			max_cyc += mem_speed * 3;
-			if (((a & 0x400000u) == 0 || (a >> 16) == 0x7Eu) && (a & 0xFFFFu) < 0x1FFFu)
+			if (((a & 0x400000u) == 0 || (a >> 16) == 0x7Eu) && (a & 0xFFFFu) < 0x1FFFu &&
+			    (!low_wram_code_armed || (acc & 2) == 0 || (a & 0x1FFFu) < 0x00FFu))
 			{
 				mk = MK_SPR_CONST;
 				spr_off = (uint16)(a & 0x1FFFu);
@@ -1660,6 +1688,35 @@ struct JitCtx
 		return true;
 	}
 
+	/* If Low-WRAM JIT is active, guard direct Scratchpad stack pushes against
+	 * overwriting an armed 32-byte Low-WRAM code bit (0 insns when inactive). */
+	void emit_stack_smc_guard(int lo_reg, int hi_reg, uint16 insn_pc, int save_pend)
+	{
+		if (!low_wram_code_armed)
+			return;
+		e.srl(R_T1, lo_reg, 8);
+		e.addu(R_T1, R_S6, R_T1);
+		e.lbu(R_AT, SPR_LOW_WCODE, R_T1);
+		e.srl(R_T1, lo_reg, 5);
+		e.andi(R_T1, R_T1, 7);
+		e.srlv(R_AT, R_AT, R_T1);
+		if (hi_reg != lo_reg)
+		{
+			e.srl(R_T2, hi_reg, 8);
+			e.addu(R_T2, R_S6, R_T2);
+			e.lbu(R_T1, SPR_LOW_WCODE, R_T2);
+			e.srl(R_T2, hi_reg, 5);
+			e.andi(R_T2, R_T2, 7);
+			e.srlv(R_T1, R_T1, R_T2);
+			e.or_(R_AT, R_AT, R_T1);
+		}
+		e.andi(R_AT, R_AT, 1);
+		uint32 *br_ok = e.beqz(R_AT);
+		e.nop();
+		emit_bail_at(insn_pc, save_pend);
+		e.patch_br(br_ok);
+	}
+
 	/* Inline Low-WRAM stack push/pull helpers; bail to interpreter if stack
 	 * leaves [2, 0x1FFE] (rare/never in normal SNES games). */
 	void emit_push8(int val_reg, uint16 insn_pc, int save_pend, int extra_cyc)
@@ -1669,6 +1726,7 @@ struct JitCtx
 		e.nop();
 		emit_bail_at(insn_pc, save_pend);
 		e.patch_br(br_ok);
+		emit_stack_smc_guard(R_S5, R_S5, insn_pc, save_pend);
 		e.addu(R_T0, R_S6, R_S5);
 		e.sb(val_reg, SPR_WRAM, R_T0);
 		e.addiu(R_S5, R_S5, -1);
@@ -1686,6 +1744,7 @@ struct JitCtx
 		e.nop();
 		emit_bail_at(insn_pc, save_pend);
 		e.patch_br(br_ok);
+		emit_stack_smc_guard(R_T0, R_S5, insn_pc, save_pend);
 		e.addu(R_T1, R_S6, R_T0);
 		e.sb(val_reg, SPR_WRAM, R_T1);
 		e.srl(R_T2, val_reg, 8);
@@ -1806,6 +1865,23 @@ struct JitCtx
  * mode, ROM block). Inserts into the 4-way block table + L0 cache and returns. */
 static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 {
+	{
+		uint32 entry_blk = ((ICPU.ShiftedPB | Registers.PCw) >> MEMMAP_SHIFT) & 0xFFFu;
+		if (jit_is_low_wram_blk(entry_blk))
+		{
+			/* Never compile page 0 ($0000-$00FF: direct page). */
+			if ((Registers.PCw & 0x1FFFu) < 0x0100u)
+				return NULL;
+			/* First Low-WRAM block compiled for this ROM: arm stack SMC guards
+			 * and reset existing blocks once so every push checks SPR_WRAM_CODE. */
+			if (!low_wram_code_armed)
+			{
+				low_wram_code_armed = true;
+				ps2_jit_reset();
+			}
+		}
+	}
+
 	if (jit_used + 2048 > JIT_CODE_WORDS)
 		ps2_jit_reset();
 
@@ -2283,6 +2359,7 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 			c.e.nop();
 			c.emit_bail_at(insn_pc, save_pending);
 			c.e.patch_br(br_ok);
+			c.emit_stack_smc_guard(R_T0, R_S5, insn_pc, save_pending);
 			int cyc = c.mem_speed + (c.dl_nz ? ONE_CYCLE : 0);
 			c.pending_cyc += cyc;
 			c.max_cyc += cyc;
@@ -2645,6 +2722,7 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 			c.e.nop();
 			c.emit_bail_at(insn_pc, save_pending);
 			c.e.patch_br(br_ok);
+			c.emit_stack_smc_guard(R_T0, R_S5, insn_pc, save_pending);
 			c.pending_cyc += c.mem_speed * 2 + ONE_CYCLE;
 			c.max_cyc += c.mem_speed * 2 + ONE_CYCLE;
 			c.e.li16(R_T0, base >> 8);
@@ -2702,6 +2780,7 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 			c.e.nop();
 			c.emit_bail_at(insn_pc, save_pending);
 			c.e.patch_br(br_ok);
+			c.emit_stack_smc_guard(R_T0, R_S5, insn_pc, save_pending);
 			c.e.lbu(R_T4, SPR_REG(PC) + 2, R_S6);
 			c.e.addu(R_T1, R_S6, R_S5);
 			c.e.sb(R_T4, SPR_WRAM, R_T1);
@@ -2779,19 +2858,28 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 				uint32 page = (((entry_blk & 0x1Fu) << 12) + (Registers.PCw & 0xFFFu)) >> 10;
 				((uint8 *)(0x70000000u + SPR_WRAM_CODE))[page & 0x7Fu] = 1;
 			}
+			else if (jit_is_low_wram_blk(entry_blk))
+			{
+				uint32 addr13 = Registers.PCw & 0x1FFFu;
+				uint32 bit = addr13 >> 5;
+				((uint8 *)(0x70000000u + SPR_LOW_WCODE))[(bit >> 3) & 31u] |= (uint8)(1u << (bit & 7u));
+				*(uint8 *)(0x70000000u + SPR_LOW_ARMED) = 1;
+				((uint8 *)(0x70000000u + SPR_WRAM_CODE))[addr13 >> 10] = 1;
+			}
 			return jit_insert(tag, JIT_REJECT, JIT_REJECT_CYC);
 		}
 		return NULL;
 	}
 
-	/* If this block resides in Upper WRAM ($7E:2000-$7F:FFFF), arm its 1 KB
-	 * page guard(s) in Scratchpad so any overwrite invalidates cleanly. */
+	/* If this block resides in WRAM ($7E:0100-$7F:FFFF or Low-WRAM mirrors),
+	 * arm its page guard(s) in Scratchpad so any overwrite invalidates cleanly. */
 	{
 		uint32 start_pc = Registers.PCw;
 		uint32 entry_blk = ((c.shifted_pb | start_pc) >> MEMMAP_SHIFT) & 0xFFFu;
-		if ((entry_blk & 0xFE0u) == 0x7E0u)
+		if ((entry_blk & 0xFE0u) == 0x7E0u || jit_is_low_wram_blk(entry_blk))
 		{
-			uint32 base17 = (entry_blk & 0x1Fu) << 12;
+			uint32 base17 = ((entry_blk & 0xFE0u) == 0x7E0u) ? ((entry_blk & 0x1Fu) << 12)
+			                                                  : ((entry_blk & 1u) << 12);
 			uint32 blk_lo = start_pc & ~MEMMAP_MASK;
 			uint32 lo_pc = (start_pc - blk_lo > 16u) ? (start_pc - 16u) : blk_lo;
 			uint32 hi_pc = (c.pc > start_pc) ? c.pc : start_pc;
@@ -2800,6 +2888,16 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 			uint32 pg1 = (base17 + (hi_pc & 0xFFFu)) >> 10;
 			for (uint32 pg = pg0; pg <= pg1; pg++)
 				wcode[pg & 0x7Fu] = 1;
+			if (base17 < 0x2000u)
+			{
+				uint8 *lwcode = (uint8 *)(0x70000000u + SPR_LOW_WCODE);
+				uint32 lhi = (c.pc > start_pc) ? (c.pc - 1u) : start_pc;
+				uint32 b0 = (base17 + (start_pc & 0xFFFu)) >> 5;
+				uint32 b1 = (base17 + (lhi & 0xFFFu)) >> 5;
+				for (uint32 b = b0; b <= b1; b++)
+					lwcode[(b >> 3) & 31u] |= (uint8)(1u << (b & 7u));
+				*(uint8 *)(0x70000000u + SPR_LOW_ARMED) = 1;
+			}
 		}
 	}
 
@@ -2933,7 +3031,7 @@ bool ps2_jit_exec(void)
 	if (__builtin_expect((Registers.PL ^ (uint8)pw) & (MemoryFlag | IndexFlag), 0))
 		jit_fix_cycles();
 
-	return true;
+	return CPU.Cycles != cyc;
 }
 
 #else
