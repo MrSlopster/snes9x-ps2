@@ -135,7 +135,7 @@ extern "C" uint32 ps2_jit_io_w16(uint32 addr, uint32 val, uint32 wrap_order)
 #define JIT_SET_MASK (JIT_SETS - 1)
 #define JIT_WAYS 4
 #define JIT_L0_ENTRIES 64
-#define JIT_CODE_WORDS (1024 * 1024) /* 4 MB of MIPS instructions */
+#define JIT_CODE_WORDS (512 * 1024) /* 2 MB of MIPS instructions */
 #define JIT_MAX_INSNS 10
 #define JIT_MAX_BLOCK_CYC 88 /* compact extended blocks run close to H-events */
 #define JIT_REJECT_CYC 0x00100000

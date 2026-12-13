@@ -106,7 +106,7 @@ static void ps2_gsu_cache_flush(uint32_t new_cbr)
 #define GSU_SETS        4096
 #define GSU_SET_MASK    (GSU_SETS - 1)
 #define GSU_WAYS        4
-#define GSU_CODE_WORDS  (1024 * 1024) /* 4 MB */
+#define GSU_CODE_WORDS  (512 * 1024) /* 2 MB */
 #define GSU_MAX_INSNS   24
 #define GSU_MAX_NLINES  15
 #define GSU_REJECT      ((void *)ps2_gsu_jit_exit_pc)
@@ -167,16 +167,23 @@ static const GsuJitEntry *gsu_insert(uint32_t tag, void *code, uint32_t meta, ui
 	return &s[0];
 }
 
+static bool gsu_alloc_failed = false;
+
 static __attribute__((noinline, cold)) bool gsu_ensure_alloc(void)
 {
 	if (gsu_ready)
 		return true;
+	if (gsu_alloc_failed)
+		return false;
 	if (!gsu_sets)
 		gsu_sets = (GsuJitEntry (*)[GSU_WAYS])memalign(64, GSU_SETS * sizeof(*gsu_sets));
 	if (!gsu_code)
 		gsu_code = (uint32_t *)memalign(64, GSU_CODE_WORDS * sizeof(uint32_t));
 	if (!gsu_sets || !gsu_code)
+	{
+		gsu_alloc_failed = true;
 		return false;
+	}
 	memset(gsu_sets, 0, GSU_SETS * sizeof(*gsu_sets));
 	memset(gsu_l0, 0, sizeof(gsu_l0));
 	gsu_used = 0;
