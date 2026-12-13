@@ -176,9 +176,22 @@ void SMP::ee_enter() {
   unsigned cyc = 0;  /* cycles run, not yet given to tick() */
   int budget = -6 - clock;
   uint32 hi_lim = status.iplrom_enable ? 0xffc0u : 0x10000u;
+  uint32 pc_lim = hi_lim - 0x0100u;
 
   /* Plain RAM: everything but $00f0-$00ff (I/O) and $ffc0- (IPL ROM, when
    * enabled). Direct-page ($0000-$01ff) cannot reach $ffc0, saving a test. */
+  auto rd_pc = [&]() __attribute__((always_inline)) -> uint8 {
+    uint16 addr = regs.pc++;
+    cyc++;
+    if(__builtin_expect((uint32)(addr - 0x0100u) < pc_lim, 1))
+      return ram[addr];
+    if((unsigned)(addr - 0x00f0u) >= 0x10u && (unsigned)addr < hi_lim)
+      return ram[addr];
+    uint8 v = ee_read_slow_tick(addr, cyc);
+    cyc = 0;
+    budget = -6 - clock;
+    return v;
+  };
   auto rd8 = [&](uint16 addr) __attribute__((always_inline)) -> uint8 {
     cyc++;
     if(__builtin_expect((unsigned)(addr - 0x00f0) < 0x10 || (unsigned)addr >= hi_lim, 0)) {
@@ -206,6 +219,7 @@ void SMP::ee_enter() {
       cyc = 0;
       budget = -6 - clock;
       hi_lim = status.iplrom_enable ? 0xffc0u : 0x10000u;
+      pc_lim = hi_lim - 0x0100u;
     }
     ram[addr] = data;  //all writes go to RAM, even MMIO writes
   };
@@ -224,9 +238,8 @@ void SMP::ee_enter() {
   } io = { cyc };
 
   uint16 l_rd = rd, l_wr = wr, l_dp = dp, l_bit = bit;
-  uint8 l_op = (uint8)opcode_number;
 
-  #define op_readpc() rd8(regs.pc++)
+  #define op_readpc() rd_pc()
   #define op_readdp(addr) rd_dp((regs.p.p << 8) + ((addr) & 0xff))
   #define op_writedp(addr, data) wr8((regs.p.p << 8) + ((addr) & 0xff), data)
   #define op_readaddr(addr) rd8(addr)
@@ -251,14 +264,15 @@ void SMP::ee_enter() {
   #define SMP_CYC_END
 
   do {
-    l_op = op_readpc();
+    uint8 op = op_readpc();
 
-    switch(l_op) {
+    switch(op) {
       #include "core/oppseudo_misc.cpp"
       #include "core/oppseudo_mov.cpp"
       #include "core/oppseudo_pc.cpp"
       #include "core/oppseudo_read.cpp"
       #include "core/oppseudo_rmw.cpp"
+      default: __builtin_unreachable();
     }
   } while((int)cyc < budget);
 
@@ -278,7 +292,7 @@ void SMP::ee_enter() {
   #undef ee_idle_check
 
   rd = l_rd; wr = l_wr; dp = l_dp; bit = l_bit;
-  opcode_number = l_op;
+  opcode_number = 0;
   tick(cyc);
   while(clock < 0) op_step();
 }

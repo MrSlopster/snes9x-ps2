@@ -120,7 +120,7 @@ struct GsuJitEntry
 };
 static_assert(sizeof(GsuJitEntry) == 16, "GsuJitEntry size");
 
-#define GSU_L0_SIZE     256
+#define GSU_L0_SIZE     128
 #define GSU_L0_MASK     (GSU_L0_SIZE - 1)
 static GsuJitEntry gsu_l0[GSU_L0_SIZE] __attribute__((aligned(64)));
 static GsuJitEntry (*gsu_sets)[GSU_WAYS] = NULL;
@@ -2571,104 +2571,114 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	*out_clean = 1;
 	if (__builtin_expect(!gsu_ready && !gsu_ensure_alloc(), 0))
 		return cycles;
-	if (cycles >= budget || budget - cycles <= GSU.vCostCache)
-	{
-		*out_clean = 2;
-		return cycles;
-	}
-
-	uint32_t bank = GSU.vPrgBankReg & 0x7Fu;
-	if (bank >= 0x70u && bank <= 0x73u)
-		return cycles; /* GSU executing from RAM: let interpreter handle */
-	if (GSU.vMode > 3u)
-		return cycles;
-
-	uint16_t start_pc = (uint16_t)((GSU.avReg[15] - 1u) & 0xFFFFu);
-	bool cache_active = (GSU.bCacheActive != 0);
-	bool cached = false;
-	uint32_t start_fca = 0;
-	if (cache_active)
-	{
-		start_fca = (uint32_t)((start_pc - GSU.vCacheBaseReg) & 0xFFFFu);
-		if (start_fca < 512u)
-		{
-			if (!(GSU.vCacheMask & (1u << (start_fca >> 4))) && (start_pc & 0xFu) == 0xFu)
-				return cycles; /* 1/16 edge: start_pc is at line end, first fetch is next line */
-			cached = true;
-		}
-	}
-
-	uint32_t cs = (GSU.vCostCache == 1u) ? 1u : 0u;
-	uint32_t ms0 = (GSU.vCostMult == 1u) ? 1u : 0u;
-	uint32_t tag_hi = 0x80000000u | (cache_active ? (1u << 28) : 0u) | (cached ? (1u << 27) : 0u) |
-	                  ((GSU.vMode & 3u) << 25) | (ms0 << 24) | (cs << 23) | (bank << 16);
-	uint32_t tag = tag_hi | start_pc;
-
-	uint32_t l0_idx = (tag ^ (tag >> 8) ^ (tag >> 16)) & GSU_L0_MASK;
-	const GsuJitEntry *ent = &gsu_l0[l0_idx];
-	if (__builtin_expect(ent->tag != tag, 0))
-	{
-		ent = gsu_lookup(tag);
-		if (!ent)
-		{
-			ent = gsu_compile_block(tag, tag_hi, start_pc);
-			if (!ent)
-				return cycles;
-		}
-		gsu_l0[l0_idx] = *ent;
-	}
-	if (ent->code == GSU_REJECT)
-		return cycles;
-
-	uint32_t max_cyc = (ent->meta >> 20) & 0xFFFu;
-	if (budget - cycles <= max_cyc)
-	{
-		*out_clean = 2;
-		return cycles;
-	}
-	if (cache_active)
-	{
-		uint32_t min_line = ent->meta & 0xFFFu;
-		uint32_t nlines = (ent->meta >> 12) & 0xFFu;
-		uint32_t off = (min_line - (GSU.vCacheBaseReg >> 4)) & 0xFFFu;
-		if (cached)
-		{
-			uint32_t mask = (1u << nlines) - 1u;
-			if (off > (32u - nlines))
-				return cycles;
-			uint32_t missing = mask & ~(GSU.vCacheMask >> off);
-			if (__builtin_expect(missing != 0, 0))
-			{
-				if (!ent->pad && missing != (1u << ((start_fca >> 4) - off)))
-					return cycles;
-				uint32_t fill_cyc = (uint32_t)__builtin_popcount(missing) * (GSU.vCostMem << 4);
-				if (budget - cycles <= max_cyc + fill_cyc)
-				{
-					*out_clean = 2;
-					return cycles;
-				}
-				GSU.vCacheMask |= (missing << off);
-				cycles += fill_cyc;
-			}
-		}
-		else
-		{
-			if (off < 32u || off + nlines > 4096u)
-				return cycles;
-		}
-	}
 
 	GsuEnterArgs args;
 	args.gsu = &GSU;
 	args.budget = budget;
-	args.cycles_rem = budget - cycles;
-	args.tag_hi = tag_hi;
 	args.sets = (void *)&gsu_sets[0][0];
 	args.out_clean = out_clean;
 
-	/* Both budget and cache status are verified above: enter straight at body_top! */
-	ps2_gsu_jit_enter((void *)((uint32_t *)ent->code + (cache_active ? 15 : 3)), &args);
-	return GSU.vCycles;
+	for (;;)
+	{
+		if (cycles >= budget || budget - cycles <= GSU.vCostCache)
+		{
+			*out_clean = 2;
+			return cycles;
+		}
+
+		uint32_t bank = GSU.vPrgBankReg & 0x7Fu;
+		if (bank >= 0x70u && bank <= 0x73u)
+			return cycles; /* GSU executing from RAM: let interpreter handle */
+		if (GSU.vMode > 3u)
+			return cycles;
+
+		uint16_t start_pc = (uint16_t)((GSU.avReg[15] - 1u) & 0xFFFFu);
+		bool cache_active = (GSU.bCacheActive != 0);
+		bool cached = false;
+		uint32_t start_fca = 0;
+		if (cache_active)
+		{
+			start_fca = (uint32_t)((start_pc - GSU.vCacheBaseReg) & 0xFFFFu);
+			if (start_fca < 512u)
+			{
+				if (!(GSU.vCacheMask & (1u << (start_fca >> 4))) && (start_pc & 0xFu) == 0xFu)
+					return cycles; /* 1/16 edge: start_pc is at line end, first fetch is next line */
+				cached = true;
+			}
+		}
+
+		uint32_t cs = (GSU.vCostCache == 1u) ? 1u : 0u;
+		uint32_t ms0 = (GSU.vCostMult == 1u) ? 1u : 0u;
+		uint32_t tag_hi = 0x80000000u | (cache_active ? (1u << 28) : 0u) | (cached ? (1u << 27) : 0u) |
+		                  ((GSU.vMode & 3u) << 25) | (ms0 << 24) | (cs << 23) | (bank << 16);
+		uint32_t tag = tag_hi | start_pc;
+
+		uint32_t l0_idx = (tag ^ (tag >> 8) ^ (tag >> 16)) & GSU_L0_MASK;
+		const GsuJitEntry *ent = &gsu_l0[l0_idx];
+		if (__builtin_expect(ent->tag != tag, 0))
+		{
+			ent = gsu_lookup(tag);
+			if (!ent)
+			{
+				ent = gsu_compile_block(tag, tag_hi, start_pc);
+				if (!ent)
+					return cycles;
+			}
+			gsu_l0[l0_idx] = *ent;
+		}
+		if (ent->code == GSU_REJECT)
+			return cycles;
+
+		uint32_t max_cyc = (ent->meta >> 20) & 0xFFFu;
+		if (budget - cycles <= max_cyc)
+		{
+			*out_clean = 2;
+			return cycles;
+		}
+		if (cache_active)
+		{
+			uint32_t min_line = ent->meta & 0xFFFu;
+			uint32_t nlines = (ent->meta >> 12) & 0xFFu;
+			uint32_t off = (min_line - (GSU.vCacheBaseReg >> 4)) & 0xFFFu;
+			if (cached)
+			{
+				uint32_t mask = (1u << nlines) - 1u;
+				if (off > (32u - nlines))
+					return cycles;
+				uint32_t missing = mask & ~(GSU.vCacheMask >> off);
+				if (__builtin_expect(missing != 0, 0))
+				{
+					if (!ent->pad && missing != (1u << ((start_fca >> 4) - off)))
+						return cycles;
+					uint32_t fill_cyc = (uint32_t)__builtin_popcount(missing) * (GSU.vCostMem << 4);
+					if (budget - cycles <= max_cyc + fill_cyc)
+					{
+						*out_clean = 2;
+						return cycles;
+					}
+					GSU.vCacheMask |= (missing << off);
+					cycles += fill_cyc;
+				}
+			}
+			else
+			{
+				if (off < 32u || off + nlines > 4096u)
+					return cycles;
+			}
+		}
+
+		args.cycles_rem = budget - cycles;
+		args.tag_hi = tag_hi;
+
+		/* Both budget and cache status are verified above: enter straight at body_top! */
+		ps2_gsu_jit_enter((void *)((uint32_t *)ent->code + (cache_active ? 15 : 3)), &args);
+		uint32_t after = GSU.vCycles;
+		if (after <= cycles)
+			return cycles;
+		cycles = after;
+		if (!(GSU.vStatusReg & FLG_G) || cycles >= budget || !*out_clean)
+			return cycles;
+	}
 }
 
 #else

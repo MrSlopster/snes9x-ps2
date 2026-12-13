@@ -1703,7 +1703,58 @@ static inline void s9x_hdma_set_ppu (uint8 Byte, uint8 reg)
 			return;
 	}
 }
+static inline void s9x_hdma_set_ppu_pair (uint8 b0, uint8 b1, uint8 reg)
+{
+	if ((uint8)(reg - 0x0fu) <= 0x05u)
+	{
+		uint16 v = (uint16) b0 | ((uint16) b1 << 8);
+		uint32 bg = (reg - 0x0du) >> 1;
+		if (reg & 1u)
+			PPU.BG[bg].HOffset = v;
+		else
+			PPU.BG[bg].VOffset = v;
+		PPU.BGnxOFSbyte = b1;
+		Memory.FillRAM[0x2100u + reg] = b1;
+		return;
+	}
+	if (reg == 0x0du)
+	{
+		uint16 v = (uint16) b0 | ((uint16) b1 << 8);
+		PPU.BG[0].HOffset = v;
+		S9xPPULatchM7(PPU.M7HOFSLatch, PPU.M7HOFS, PPU.M7HOFSLatched);
+		PPU.M7HOFS = v;
+		PPU.BGnxOFSbyte = b1;
+		PPU.M7byte = b1;
+		Memory.FillRAM[0x210d] = b1;
+		return;
+	}
+	if (reg == 0x0eu)
+	{
+		uint16 v = (uint16) b0 | ((uint16) b1 << 8);
+		PPU.BG[0].VOffset = v;
+		S9xPPULatchM7(PPU.M7VOFSLatch, PPU.M7VOFS, PPU.M7VOFSLatched);
+		PPU.M7VOFS = v;
+		PPU.BGnxOFSbyte = b1;
+		PPU.M7byte = b1;
+		Memory.FillRAM[0x210e] = b1;
+		return;
+	}
+	if ((uint8)(reg - 0x1bu) <= 0x03u)
+	{
+		short v = (short) ((uint16) b0 | ((uint16) b1 << 8));
+		if (reg == 0x1bu) { PPU.MatrixA = v; PPU.Need16x8Mulitply = TRUE; }
+		else if (reg == 0x1cu) { PPU.MatrixB = v; PPU.Need16x8Mulitply = TRUE; }
+		else if (reg == 0x1du) { PPU.MatrixC = v; }
+		else { PPU.MatrixD = v; }
+		PPU.M7byte = b1;
+		Memory.FillRAM[0x2100u + reg] = b1;
+		return;
+	}
+	s9x_hdma_set_ppu(b0, reg);
+	s9x_hdma_set_ppu(b1, reg);
+}
 #define HDMA_PPU_WRITE(Val, Off) s9x_hdma_set_ppu((Val), (uint8) (p->BAddress + (Off)))
+#define HDMA_PPU_WRITE_PAIR(B0, B1, Off) s9x_hdma_set_ppu_pair((B0), (B1), (uint8) (p->BAddress + (Off)))
 #else
 #define HDMA_PPU_WRITE(Val, Off) S9xSetPPU((Val), 0x2100 + p->BAddress + (Off))
 #endif
@@ -1950,15 +2001,25 @@ uint8 S9xDoHDMA (uint8 byte)
 
 								case 2:
 								case 6:
+#ifdef _EE
+									HDMA_PPU_WRITE_PAIR(*(HDMAMemPointers[d] + 0), *(HDMAMemPointers[d] + 1), 0);
+									ADD_CYCLES(SLOW_ONE_CYCLE * 2);
+#else
 									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 1), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
+#endif
 									HDMAMemPointers[d] += 2;
 									break;
 
 								case 3:
 								case 7:
+#ifdef _EE
+									HDMA_PPU_WRITE_PAIR(*(HDMAMemPointers[d] + 0), *(HDMAMemPointers[d] + 1), 0);
+									HDMA_PPU_WRITE_PAIR(*(HDMAMemPointers[d] + 2), *(HDMAMemPointers[d] + 3), 1);
+									ADD_CYCLES(SLOW_ONE_CYCLE * 4);
+#else
 									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 0), 0);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 1), 0);
@@ -1967,6 +2028,7 @@ uint8 S9xDoHDMA (uint8 byte)
 									ADD_CYCLES(SLOW_ONE_CYCLE);
 									HDMA_PPU_WRITE(*(HDMAMemPointers[d] + 3), 1);
 									ADD_CYCLES(SLOW_ONE_CYCLE);
+#endif
 									HDMAMemPointers[d] += 4;
 									break;
 
