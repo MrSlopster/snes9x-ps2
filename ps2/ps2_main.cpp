@@ -123,6 +123,8 @@ static void ps2_sound_resume(void)
 		S9xAPUSetFastSound(&null_fast_sink);
 	else if (!fast)
 		S9xAPUSetFastSound(NULL);
+	if (!fast && ps2_cfg.sound == PS2_SOUND_ACCURATE && ps2_sound_ok)
+		audsrv_driver.start();
 	S9xSetSoundMute((fast || ps2_cfg.sound == PS2_SOUND_OFF) ? TRUE : FALSE);
 
 	char line[160];
@@ -148,6 +150,8 @@ static void ps2_sound_pause(void)
 {
 	S9xSetSoundMute(TRUE);
 	ps2_spu_silence();
+	if (ps2_sound_ok && !ps2_spu_enabled())
+		audsrv_driver.stop();
 }
 
 extern "C" {

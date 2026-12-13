@@ -139,8 +139,15 @@ void ps2_video_settle(void)
 {
 	if (awaiting < 0)
 		return;
-	dma_wait_fast();
+	dma_channel_wait(DMA_CHANNEL_GIF, 0);
 	dma_channel_wait(DMA_CHANNEL_VIF1, 0);
+#ifdef _MIPS_ARCH_R5900
+	if (gs_layout)
+	{
+		while ((*(volatile u32 *)0x10003C00u) & 0x1F00000Fu)
+			;
+	}
+#endif
 	for (;;)
 	{
 		DIntr();
@@ -532,16 +539,26 @@ void ps2_video_frame(const unsigned short *src, int src_pitch, int width, int he
 	/* Write back the core's freshly rendered pixels (and this packet) to
 	 * RAM. FlushCache(0) costs a fixed 8 KB D-cache walk, much cheaper
 	 * than a per-line SyncDCache over up to 480 KB of frame. */
+	/* Never fire GIF Path 3 while VIF1/VU1 (Path 1/2) is still draining. */
+	if (gs_layout)
+	{
+		dma_channel_wait(DMA_CHANNEL_VIF1, 0);
+#ifdef _MIPS_ARCH_R5900
+		while ((*(volatile u32 *)0x10003C00u) & 0x1F00000Fu)
+			;
+#endif
+	}
+	/* Clear any stale FINISH bit before sending the GIF chain. */
+	*GS_REG_CSR = 2;
 	FlushCache(0);
 	dma_channel_send_chain(DMA_CHANNEL_GIF, frame_packet->data, q - frame_packet->data, 0, 0);
 
 	/* The DMA reads GFX.Screen in place: the core must not render the next
-	 * frame until it is done (dma_wait_fast, armed in init). FINISH is the
-	 * last thing in the chain, so draw_wait_finish also proves every REF
-	 * read is done, and that the back buffer is complete before it is
-	 * queued for display. Keep both. */
-	dma_wait_fast();
+	 * frame until it is done. Wait for GIF DMA and GS FINISH, then clear
+	 * CSR.FINISH so a subsequent async GS frame never sees a stale FINISH. */
+	dma_channel_wait(DMA_CHANNEL_GIF, 0);
 	draw_wait_finish();
+	*GS_REG_CSR = 2;
 
 	present(target);
 }
@@ -575,6 +592,7 @@ unsigned ps2_video_present_commands(const void **commands, int width, int height
 		return 0;
 	PS2_STAGE("present: waiting for a back buffer");
 	present_target = acquire_back_buffer();
+	*GS_REG_CSR = 2; /* ensure no stale FINISH before async VIF1 frame */
 	qword_t *q = present_commands(frame_packet->data, present_target, width, height);
 	*commands = frame_packet->data;
 	return (unsigned)(q - frame_packet->data);
