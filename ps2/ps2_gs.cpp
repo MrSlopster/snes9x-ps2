@@ -632,7 +632,7 @@ static Atlas atlas[3]; /* by BG.TileShift - 4 */
 
 static void atlas_setup(void)
 {
-	atlas[0] = { vram->atlas2 >> 6, 1024 / 64, GS_PSM_4, 10, 9, 127, S9xGSTileValid2, 0 };
+	atlas[0] = { vram->atlas2 >> 6, 1024 / 64, GS_PSM_4, 10, 9, 126, S9xGSTileValid2, 0 };
 	atlas[1] = { vram->atlas4 >> 6, 512 / 64, GS_PSM_4, 9, 9, 63, S9xGSTileValid4, 0 };
 	atlas[2] = { vram->atlas8 >> 6, 512 / 64, GS_PSM_8, 9, 8, 63, S9xGSTileValid8, 0 };
 	for (int i = 0; i < 3; i++)
@@ -640,14 +640,14 @@ static void atlas_setup(void)
 					    GS_PSM_16, 0, 0, 1);
 }
 
-/* Exact division/remainder by 127 (n < 4096) or 63 (n < 2048) with shifts
- * and adds: avoids both 37-cycle divisions and 24 KB of LUTs in D-cache. */
+/* Exact division/remainder by 126 (n < 4096, keeping tx <= 1008 so u1 = 1016.5
+ * never overflows the 14-bit GS UV register at 1024.0) or 63 (n < 2048). */
 static inline void tile_xy(const Atlas &a, unsigned n, int &tx, int &ty)
 {
-	if (a.cols == 127)
+	if (a.cols == 126)
 	{
-		unsigned q = (n + (n >> 7) + 1) >> 7;
-		unsigned r = n - (q << 7) + q;
+		unsigned q = (n * 2081u) >> 18;
+		unsigned r = n - q * 126u;
 		tx = (int)(8 + (r << 3));
 		ty = (int)(8 + (q << 3));
 	}
