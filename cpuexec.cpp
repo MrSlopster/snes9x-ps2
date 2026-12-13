@@ -221,6 +221,7 @@ void S9xMainLoop (void)
 				CPU.Cycles += CPU.MemSpeed;
 				Opcodes = ICPU.S9xOpcodes;
 
+#ifndef _EE
 				if (CPU.Cycles > 1000000)
 				{
 					Settings.StopEmulation = true;
@@ -228,6 +229,7 @@ void S9xMainLoop (void)
 					S9xMessage(S9X_FATAL_ERROR, 0, "CPU is deadlocked");
 					return;
 				}
+#endif
 			}
 			else
 			{

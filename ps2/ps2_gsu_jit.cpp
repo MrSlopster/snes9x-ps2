@@ -2586,13 +2586,14 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 	uint16_t start_pc = (uint16_t)((GSU.avReg[15] - 1u) & 0xFFFFu);
 	bool cache_active = (GSU.bCacheActive != 0);
 	bool cached = false;
+	uint32_t start_fca = 0;
 	if (cache_active)
 	{
-		uint32_t fca = (uint32_t)((start_pc - GSU.vCacheBaseReg) & 0xFFFFu);
-		if (fca < 512u)
+		start_fca = (uint32_t)((start_pc - GSU.vCacheBaseReg) & 0xFFFFu);
+		if (start_fca < 512u)
 		{
-			if (!(GSU.vCacheMask & (1u << (fca >> 4))))
-				return cycles; /* cold cache line: let interpreter fill it first */
+			if (!(GSU.vCacheMask & (1u << (start_fca >> 4))) && (start_pc & 0xFu) == 0xFu)
+				return cycles; /* 1/16 edge: start_pc is at line end, first fetch is next line */
 			cached = true;
 		}
 	}
@@ -2638,7 +2639,7 @@ uint32_t ps2_gsu_jit_exec(uint32_t cycles, uint32_t budget, int *out_clean)
 			uint32_t missing = mask & ~(GSU.vCacheMask >> off);
 			if (__builtin_expect(missing != 0, 0))
 			{
-				if (!ent->pad)
+				if (!ent->pad && missing != (1u << ((start_fca >> 4) - off)))
 					return cycles;
 				uint32_t fill_cyc = (uint32_t)__builtin_popcount(missing) * (GSU.vCostMem << 4);
 				if (budget - cycles <= max_cyc + fill_cyc)
