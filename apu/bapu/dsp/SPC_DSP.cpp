@@ -1457,7 +1457,35 @@ void SPC_DSP::fast_scan()
 
 	if ( fast_sink->echo )
 	{
-		int ec [6] = { (int8_t) REG(evoll), (int8_t) REG(evolr), (int8_t) REG(efb),
+		/* Scale EFB by the 8-tap SNES FIR filter's RMS gain (Parseval):
+		 * games like Bugs Bunny set EFB=-127 with attenuating FIR taps,
+		 * which would otherwise feed SPU2 ECHO with 100% infinite feedback. */
+		unsigned fir_sq = 0;
+		for ( int i = 0; i < 8; i++ )
+		{
+			int c = (int8_t) m.regs [i * 0x10 + 0x0F];
+			fir_sq += (unsigned) (c * c);
+		}
+		unsigned fir_rms = 0;
+		for ( unsigned bit = 1u << 16; bit; bit >>= 2 )
+		{
+			if ( fir_sq >= fir_rms + bit )
+			{
+				fir_sq -= fir_rms + bit;
+				fir_rms = (fir_rms >> 1) + bit;
+			}
+			else
+				fir_rms >>= 1;
+		}
+		if ( fir_rms > 128 )
+			fir_rms = 128;
+		int efb_eff = ((int8_t) REG(efb) * (int) fir_rms) / 128;
+		if ( efb_eff > 112 )
+			efb_eff = 112;
+		else if ( efb_eff < -112 )
+			efb_eff = -112;
+
+		int ec [6] = { (int8_t) REG(evoll), (int8_t) REG(evolr), efb_eff,
 			       REG(edl) & 0x0F, REG(eon), (REG(flg) & 0x60) };
 		if ( ec [0] != fast_echo [0] || ec [1] != fast_echo [1] || ec [2] != fast_echo [2] ||
 		     ec [3] != fast_echo [3] || ec [4] != fast_echo [4] || ec [5] != fast_echo [5] )
