@@ -267,18 +267,18 @@ void S9xSyncSpeed(void)
 	bool late = lead < 0;
 
 	/* AUTO_FRAMERATE: render everything when there is spare time,
-	 * otherwise render 1-in-10 while catching up (unix logic). (A fixed
-	 * frame skip was applied above.) */
+	 * otherwise skip at most 1 frame in a row (30 fps visual floor).
+	 * With GS rendering costing ~1 ms/frame, skipping 9-of-10 barely
+	 * saves time while turning a 55 fps game into a 6 fps slideshow. */
 	if (Settings.SkipFrames == AUTO_FRAMERATE)
 	{
-		IPPU.RenderThisFrame = (++IPPU.SkippedFrames >= (late ? 10u : 1u)) ? TRUE : FALSE;
+		IPPU.RenderThisFrame = (++IPPU.SkippedFrames >= (late ? 2u : 1u)) ? TRUE : FALSE;
 		if (IPPU.RenderThisFrame)
 			IPPU.SkippedFrames = 0;
 	}
 
-	/* Half a second behind means a pause happened (menu, state load,
-	 * another ROM); resync instead of fast-forwarding. */
-	if (late && (uint32)(-lead) >= ee_hz / 2)
+	/* More than 4 frames behind: resync instead of fast-forwarding in a burst. */
+	if (late && (uint32)(-lead) >= 4u * frame_cycles)
 		next = now;
 
 	/* Wait for this frame's target time. */
