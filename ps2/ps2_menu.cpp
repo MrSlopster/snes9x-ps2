@@ -35,6 +35,9 @@ extern "C" {
 #include "ps2_config.h"
 #include "ps2_net.h"
 #include "ps2_spu.h"
+#include "ps2_gs.h"
+#include "ps2_jit.h"
+#include "ps2_smp_jit.h"
 #include "ps2_dirs.h"
 #include "fscompat.h"
 #include "snapshot.h"
@@ -378,6 +381,10 @@ enum
 	SET_FPS,
 	SET_SOUND,
 	SET_RENDERER,
+	SET_GS_DEFER,
+	SET_JIT,
+	SET_SMP_JIT,
+	SET_IDLE_SKIP,
 	SET_NETLOG,
 	SET_DEFAULTS,
 	SET_BACK,
@@ -450,6 +457,10 @@ void ps2_menu_settings(void)
 		rows[SET_FPS] = { "Overlay", std::string("< ") + overlay_names[ps2_cfg.overlay] + " >", col_text };
 		rows[SET_SOUND] = { "Sound", std::string("< ") + sound_names[ps2_cfg.sound] + " >", col_text };
 		rows[SET_RENDERER] = { "Renderer", std::string("< ") + renderer_names[ps2_cfg.renderer] + " >", col_text };
+		rows[SET_GS_DEFER] = { "GS deferred bands", ps2_gs_defer ? "< On >" : "< Off >", col_text };
+		rows[SET_JIT] = { "CPU JIT", ps2_jit_enabled ? "< On >" : "< Off >", col_text };
+		rows[SET_SMP_JIT] = { "Audio JIT (SPC700)", ps2_smp_jit_enabled ? "< On >" : "< Off >", col_text };
+		rows[SET_IDLE_SKIP] = { "Idle loop skip", ps2_cfg.idle_skip ? "< On >" : "< Off >", col_text };
 		rows[SET_NETLOG] = { "Network log", !ps2_cfg.netlog ? "< Off >" : ps2_net_ready() ? "< On >" : "< On (not connected) >", col_text };
 		rows[SET_DEFAULTS] = { "Reset to defaults", "", col_dir };
 		rows[SET_BACK] = { "Back", "", col_dir };
@@ -513,6 +524,20 @@ void ps2_menu_settings(void)
 			case SET_RENDERER:
 				ps2_cfg.renderer = wrap(ps2_cfg.renderer + dir, 0, PS2_RENDERER_COUNT - 1);
 				break;
+			case SET_GS_DEFER:
+				ps2_gs_defer = !ps2_gs_defer;
+				break;
+			case SET_JIT:
+				ps2_jit_enabled = !ps2_jit_enabled;
+				ps2_jit_reset();
+				break;
+			case SET_SMP_JIT:
+				ps2_smp_jit_enabled = !ps2_smp_jit_enabled;
+				ps2_smp_jit_reset();
+				break;
+			case SET_IDLE_SKIP:
+				ps2_cfg.idle_skip = !ps2_cfg.idle_skip;
+				break;
 			case SET_NETLOG:
 				ps2_cfg.netlog = !ps2_cfg.netlog;
 				if (ps2_cfg.netlog && !ps2_net_start())
@@ -524,8 +549,14 @@ void ps2_menu_settings(void)
 				{
 					std::string keep_dir = ps2_cfg.last_dir;
 					int old_mode = ps2_cfg.video_mode;
+					int old_jit = ps2_jit_enabled;
+					int old_smp_jit = ps2_smp_jit_enabled;
 					ps2_config_defaults();
 					ps2_cfg.last_dir = keep_dir;
+					if (ps2_jit_enabled != old_jit)
+						ps2_jit_reset();
+					if (ps2_smp_jit_enabled != old_smp_jit)
+						ps2_smp_jit_reset();
 					ps2_video_set_filter(ps2_cfg.filter);
 					if (ps2_cfg.video_mode != old_mode)
 					{

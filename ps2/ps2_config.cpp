@@ -43,6 +43,9 @@ void ps2_config_defaults(void)
 	ps2_cfg.gs_compare = false;
 	ps2_cfg.idle_skip = true;
 	ps2_cfg.dump_frames = false;
+	ps2_jit_enabled = 1;
+	ps2_smp_jit_enabled = 1;
+	ps2_gs_defer = 1;
 	ps2_cfg.netlog_host.clear();
 	ps2_cfg.last_dir.clear();
 	ps2_bench_frames = 0;
@@ -135,6 +138,9 @@ bool ps2_config_save(void)
 	fprintf(f, "show_fps=%d\n", ps2_cfg.overlay);
 	fprintf(f, "sound=%d\n", ps2_cfg.sound);
 	fprintf(f, "renderer=%d\n", ps2_cfg.renderer);
+	fprintf(f, "gs_defer=%d\n", ps2_gs_defer ? 1 : 0);
+	fprintf(f, "jit=%d\n", ps2_jit_enabled ? 1 : 0);
+	fprintf(f, "smp_jit=%d\n", ps2_smp_jit_enabled ? 1 : 0);
 	fprintf(f, "idle_skip=%d\n", ps2_cfg.idle_skip ? 1 : 0);
 	fprintf(f, "netlog=%d\n", ps2_cfg.netlog ? 1 : 0);
 	fprintf(f, "netlog_host=%s\n", ps2_cfg.netlog_host.c_str());
@@ -146,10 +152,6 @@ bool ps2_config_save(void)
 		fprintf(f, "dump_frames=1\n");
 	if (ps2_prof_sample_all)
 		fprintf(f, "psamp_all=1\n");
-	if (!ps2_jit_enabled)
-		fprintf(f, "jit=0\n");
-	if (!ps2_smp_jit_enabled)
-		fprintf(f, "smp_jit=0\n");
 	fclose(f);
 	return true;
 }
