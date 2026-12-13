@@ -385,6 +385,7 @@ enum
 	SET_JIT,
 	SET_SMP_JIT,
 	SET_IDLE_SKIP,
+	SET_BROWSER,
 	SET_NETLOG,
 	SET_DEFAULTS,
 	SET_BACK,
@@ -461,6 +462,7 @@ void ps2_menu_settings(void)
 		rows[SET_JIT] = { "CPU JIT", ps2_jit_enabled ? "< On >" : "< Off >", col_text };
 		rows[SET_SMP_JIT] = { "Audio JIT (SPC700)", ps2_smp_jit_enabled ? "< On >" : "< Off >", col_text };
 		rows[SET_IDLE_SKIP] = { "Idle loop skip", ps2_cfg.idle_skip ? "< On >" : "< Off >", col_text };
+		rows[SET_BROWSER] = { "ROM browser", ps2_cfg.show_recent ? "< Recent ROMs >" : "< Folder >", col_text };
 		rows[SET_NETLOG] = { "Network log", !ps2_cfg.netlog ? "< Off >" : ps2_net_ready() ? "< On >" : "< On (not connected) >", col_text };
 		rows[SET_DEFAULTS] = { "Reset to defaults", "", col_dir };
 		rows[SET_BACK] = { "Back", "", col_dir };
@@ -538,6 +540,9 @@ void ps2_menu_settings(void)
 			case SET_IDLE_SKIP:
 				ps2_cfg.idle_skip = !ps2_cfg.idle_skip;
 				break;
+			case SET_BROWSER:
+				ps2_cfg.show_recent = !ps2_cfg.show_recent;
+				break;
 			case SET_NETLOG:
 				ps2_cfg.netlog = !ps2_cfg.netlog;
 				if (ps2_cfg.netlog && !ps2_net_start())
@@ -548,11 +553,13 @@ void ps2_menu_settings(void)
 				if (activate)
 				{
 					std::string keep_dir = ps2_cfg.last_dir;
+					std::vector<std::string> keep_recent = ps2_cfg.recent_roms;
 					int old_mode = ps2_cfg.video_mode;
 					int old_jit = ps2_jit_enabled;
 					int old_smp_jit = ps2_smp_jit_enabled;
 					ps2_config_defaults();
 					ps2_cfg.last_dir = keep_dir;
+					ps2_cfg.recent_roms = keep_recent;
 					if (ps2_jit_enabled != old_jit)
 						ps2_jit_reset();
 					if (ps2_smp_jit_enabled != old_smp_jit)
@@ -705,8 +712,64 @@ std::string ps2_menu_pick_rom(const char *start_dir, const char *message,
 				sel = i;
 	}
 
+	bool recent_view = ps2_cfg.show_recent;
+	int rsel = 0, rtop = 0;
+
 	while (1)
 	{
+		if (recent_view)
+		{
+			int rn = (int)ps2_cfg.recent_roms.size();
+			if (rsel >= rn)
+				rsel = rn > 0 ? rn - 1 : 0;
+			keep_visible(rsel, rtop);
+
+			std::vector<Row> rows;
+			for (const std::string &p : ps2_cfg.recent_roms)
+			{
+				size_t sl = p.rfind('/');
+				std::string name = sl == std::string::npos ? p : p.substr(sl + 1);
+				std::string dir = sl == std::string::npos ? "" : p.substr(0, sl + 1);
+				rows.push_back({ name, dir, col_text });
+			}
+
+			render_list("Snes9x " VERSION " for PS2 - recent ROMs", "Last played (SELECT for folders)",
+				    rows, rsel, rtop,
+				    "(no recent ROMs yet - press SELECT for folders)",
+				    status, status_err, "X open  O folders  SELECT folders  START settings");
+
+			unsigned b = poll_buttons();
+			if (b & PAD_START)
+			{
+				ps2_menu_settings();
+				recent_view = ps2_cfg.show_recent;
+				wait_release();
+			}
+			else if (b & (PAD_SELECT | PAD_CIRCLE | PAD_TRIANGLE))
+			{
+				recent_view = false;
+				ps2_cfg.show_recent = false;
+				ps2_config_save();
+				status.clear();
+				wait_release();
+			}
+			else if (b & PAD_UP && rn)
+				rsel = (rsel + rn - 1) % rn;
+			else if (b & PAD_DOWN && rn)
+				rsel = (rsel + 1) % rn;
+			else if (b & (PAD_L1 | PAD_LEFT) && rn)
+				rsel = std::max(0, rsel - LIST_ROWS);
+			else if (b & (PAD_R1 | PAD_RIGHT) && rn)
+				rsel = std::min(rn - 1, rsel + LIST_ROWS);
+			else if (b & PAD_CROSS && rn)
+			{
+				std::string picked = ps2_cfg.recent_roms[rsel];
+				wait_release();
+				return picked;
+			}
+			continue;
+		}
+
 		keep_visible(sel, top);
 
 		std::vector<Row> rows;
@@ -716,7 +779,7 @@ std::string ps2_menu_pick_rom(const char *start_dir, const char *message,
 		render_list("Snes9x " VERSION " for PS2 - select a ROM", cwd.empty() ? "Devices" : cwd,
 			    rows, sel, top,
 			    cwd.empty() ? "(no storage devices found)" : "(no ROMs or folders here)",
-			    status, status_err, "X open   O back   L1/R1 page   START settings");
+			    status, status_err, "X open  O back  SELECT recent  START settings");
 
 		unsigned b = poll_buttons();
 		int n = (int)items.size();
@@ -724,6 +787,16 @@ std::string ps2_menu_pick_rom(const char *start_dir, const char *message,
 		if (b & PAD_START)
 		{
 			ps2_menu_settings();
+			recent_view = ps2_cfg.show_recent;
+			wait_release();
+		}
+		else if (b & PAD_SELECT)
+		{
+			recent_view = true;
+			ps2_cfg.show_recent = true;
+			ps2_config_save();
+			rsel = rtop = 0;
+			status.clear();
 			wait_release();
 		}
 		else if (b & PAD_UP && n)

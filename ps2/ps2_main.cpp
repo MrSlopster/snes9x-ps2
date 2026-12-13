@@ -650,7 +650,11 @@ int main(int argc, char **argv)
 	ps2_menu_status("Loading", Memory.ROMFilename.c_str(), "Loading save data...");
 	ps2_dirs_rom_loaded();
 	if (!cli_batch)
+	{
+		ps2_config_add_recent(rom_path);
+		ps2_config_save();
 		Memory.LoadSRAM(ps2_sram_load_path().c_str());
+	}
 
 	/* Stays on screen until the first emulated frame replaces it: if it
 	 * never goes away, emulation (or the first audio push) is stuck. */

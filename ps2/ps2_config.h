@@ -2,8 +2,10 @@
 /* Port settings, persisted as key=value lines in <base>/ps2.cfg. */
 
 #include <string>
+#include <vector>
 
 #define PS2_FRAMESKIP_AUTO (-1)
+#define PS2_RECENT_MAX 16
 
 enum
 {
@@ -44,6 +46,8 @@ struct Ps2Config
 	bool dump_frames;       /* debug: raw frame dumps with the profiler */
 	std::string netlog_host; /* "a.b.c.d[:port]", empty = subnet broadcast */
 	std::string last_dir; /* browser start folder */
+	bool show_recent;     /* ROM browser: show recent ROMs list instead of folder */
+	std::vector<std::string> recent_roms; /* most-recently-played ROM paths */
 };
 
 extern Ps2Config ps2_cfg;
@@ -51,6 +55,7 @@ extern int ps2_bench_frames;
 extern bool ps2_bench_mode;
 
 void ps2_config_defaults(void);
+void ps2_config_add_recent(const std::string &path);
 bool ps2_config_set_kv(const char *key, const char *val);
 /* Missing file or unknown keys keep the defaults. */
 void ps2_config_load(void);

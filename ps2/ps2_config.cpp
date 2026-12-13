@@ -48,8 +48,26 @@ void ps2_config_defaults(void)
 	ps2_gs_defer = 1;
 	ps2_cfg.netlog_host.clear();
 	ps2_cfg.last_dir.clear();
+	ps2_cfg.show_recent = false;
+	ps2_cfg.recent_roms.clear();
 	ps2_bench_frames = 0;
 	ps2_bench_mode = false;
+}
+
+void ps2_config_add_recent(const std::string &path)
+{
+	if (path.empty())
+		return;
+	for (size_t i = 0; i < ps2_cfg.recent_roms.size(); )
+	{
+		if (ps2_cfg.recent_roms[i] == path)
+			ps2_cfg.recent_roms.erase(ps2_cfg.recent_roms.begin() + i);
+		else
+			i++;
+	}
+	ps2_cfg.recent_roms.insert(ps2_cfg.recent_roms.begin(), path);
+	if (ps2_cfg.recent_roms.size() > PS2_RECENT_MAX)
+		ps2_cfg.recent_roms.resize(PS2_RECENT_MAX);
 }
 
 bool ps2_config_set_kv(const char *key, const char *val)
@@ -95,6 +113,20 @@ bool ps2_config_set_kv(const char *key, const char *val)
 		ps2_cfg.netlog_host = val;
 	else if (!strcmp(key, "last_dir"))
 		ps2_cfg.last_dir = val;
+	else if (!strcmp(key, "show_recent"))
+		ps2_cfg.show_recent = n != 0;
+	else if (!strcmp(key, "recent_rom"))
+	{
+		if (val[0] && ps2_cfg.recent_roms.size() < PS2_RECENT_MAX)
+		{
+			bool dup = false;
+			for (size_t i = 0; i < ps2_cfg.recent_roms.size(); i++)
+				if (ps2_cfg.recent_roms[i] == val)
+					dup = true;
+			if (!dup)
+				ps2_cfg.recent_roms.push_back(val);
+		}
+	}
 	else
 		return false;
 	return true;
@@ -145,6 +177,9 @@ bool ps2_config_save(void)
 	fprintf(f, "netlog=%d\n", ps2_cfg.netlog ? 1 : 0);
 	fprintf(f, "netlog_host=%s\n", ps2_cfg.netlog_host.c_str());
 	fprintf(f, "last_dir=%s\n", ps2_cfg.last_dir.c_str());
+	fprintf(f, "show_recent=%d\n", ps2_cfg.show_recent ? 1 : 0);
+	for (size_t i = 0; i < ps2_cfg.recent_roms.size(); i++)
+		fprintf(f, "recent_rom=%s\n", ps2_cfg.recent_roms[i].c_str());
 	/* Debug switches, set by hand: kept if they were there. */
 	if (ps2_cfg.gs_compare)
 		fprintf(f, "gs_compare=1\n");
