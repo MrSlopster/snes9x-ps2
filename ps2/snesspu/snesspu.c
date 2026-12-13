@@ -66,6 +66,8 @@ static unsigned int cur_noise_clk = 0;
 static unsigned int cur_effect_en = 0;
 static int cur_echo_delay = -1;
 static int cur_echo_fb = -1;
+static s16 cur_evol_l = 0;
+static s16 cur_evol_r = 0;
 
 static void sync_core_attr(void)
 {
@@ -97,8 +99,8 @@ static void set_echo_cfg(int write_en, int edl, int efb_s8)
 		memset(&eff, 0, sizeof(eff));
 		eff.core = CORE;
 		eff.mode = SD_EFFECT_MODE_ECHO;
-		eff.depth_L = 0;
-		eff.depth_R = 0;
+		eff.depth_L = cur_evol_l;
+		eff.depth_R = cur_evol_r;
 		eff.delay = delay;
 		eff.feedback = fb;
 		sceSdSetAddr(CORE | SD_ADDR_EEA, SNESSPU_ECHO_EEA);
@@ -134,6 +136,8 @@ static void all_off(void)
 	sceSdSetSwitch(CORE | SD_SWITCH_VMIXER, 0);
 	sceSdSetParam(CORE | SD_PARAM_EVOLL, 0);
 	sceSdSetParam(CORE | SD_PARAM_EVOLR, 0);
+	cur_evol_l = 0;
+	cur_evol_r = 0;
 	cur_effect_en = 0;
 	sync_core_attr();
 	koff_deferred = 0;
@@ -228,9 +232,11 @@ static void apply_due(void)
 			kon = koff = 0;
 			break;
 		case SNESSPU_EV_EVOLL:
+			cur_evol_l = (s16)e->value;
 			sceSdSetParam(CORE | SD_PARAM_EVOLL, e->value);
 			break;
 		case SNESSPU_EV_EVOLR:
+			cur_evol_r = (s16)e->value;
 			sceSdSetParam(CORE | SD_PARAM_EVOLR, e->value);
 			break;
 		case SNESSPU_EV_EON:

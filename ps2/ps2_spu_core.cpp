@@ -317,9 +317,13 @@ void spu_core_global(unsigned time, int mvol_l, int mvol_r, int flg, int non, in
 void spu_core_echo(unsigned time, int evol_l, int evol_r, int efb, int edl, int eon, int flg_ec)
 {
 	bool mute = (flg_ec & 0x40) != 0;
-	bool write_en = ((flg_ec & 0x20) == 0) && (eon != 0) && !mute;
-	int el = (mute || !eon) ? 0 : (evol_l * 0x80) & 0x7FFF;
-	int er = (mute || !eon) ? 0 : (evol_r * 0x80) & 0x7FFF;
+	/* EON only gates dry voice input to the echo buffer (VMIXEL/VMIXER);
+	 * toggling ATTR_EFFECT_EN or hard-zeroing EVOL when EON==0 chops the
+	 * live echo tail and causes loud pops on real SPU2 hardware (e.g. DKC). */
+	bool write_en = ((flg_ec & 0x20) == 0) && !mute;
+	/* SPU2 EVOLL/EVOLR are 16-bit signed (bit 15 is sign, not sweep mode). */
+	int el = mute ? 0 : (uint16_t)(int16_t)(evol_l * 0x80);
+	int er = mute ? 0 : (uint16_t)(int16_t)(evol_r * 0x80);
 	int cfg = ((edl & 0x0F) << 8) | ((uint8_t)efb);
 	int wr = write_en ? 1 : 0;
 
