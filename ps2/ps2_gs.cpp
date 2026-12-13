@@ -2267,6 +2267,12 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 	const int clut0 = vram->clut[0] >> 6;
 	uint32 tiles_emitted = 0;
 
+	if (!vu1_tag || vu1_prog != VU1_PC_TILES || rgbaq != vu1_tile_rgbaq)
+		tile_emit_setup(vu1_tile_tex0 ? vu1_tile_tex0 : base_tex0, rgbaq);
+	u64 *lsp = sp;
+	unsigned lcnt = vu1_count;
+	u64 ltex0 = vu1_tile_tex0;
+
 	for (int ci = 0; ci < ncols; ci++)
 	{
 		const OptCol &col = cols[ci];
@@ -2297,7 +2303,13 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 			if (bf != BLANK_TILE)
 			{
 				if (__builtin_expect(!valid[n], 0))
+				{
+					sp = lsp; vu1_count = lcnt;
 					tile_upload(a, n, &buf[n << 6]);
+					if (!vu1_tag || vu1_prog != VU1_PC_TILES)
+						tile_emit_setup(base_tex0 | ((u64)(clut0 + ((int)(Tile >> 10) & 7)) << 37), rgbaq);
+					lsp = sp; lcnt = vu1_count; ltex0 = vu1_tile_tex0;
+				}
 
 				unsigned q = (n + (n >> 6) + 1u) >> 6;
 				unsigned r = n - (q << 6) + q;
@@ -2312,13 +2324,31 @@ static __attribute__((noinline)) void draw_bg_offset_vopt_cols(
 
 				int cbp = clut0 + ((int)(Tile >> 10) & 7);
 				u64 tex0 = base_tex0 | ((u64)cbp << 37);
+				if (__builtin_expect(tex0 != ltex0, 0))
+				{
+					sp = lsp; vu1_count = lcnt;
+					tile_emit_setup(tex0, rgbaq);
+					lsp = sp; lcnt = vu1_count; ltex0 = tex0;
+				}
 				unsigned z = (Tile & 0x2000u) ? Zh : Zl;
 				tiles_emitted++;
-				tile_emit_vu1(tex0, rgbaq, u0_p, v0_p, x0_gs, (int)y, du, dv, dx_gs, z);
+				u64 lo = (u64)(u16)u0_p | ((u64)(u16)v0_p << 16) | ((u64)(u16)x0_gs << 32) | ((u64)(u16)y << 48);
+				u64 hi = (u64)(u16)du | ((u64)(u16)dv << 16) | ((u64)(u16)dx_gs << 32) | ((u64)(u16)z << 48);
+				sq_pair(lsp, lo, hi);
+				lsp += 2;
+				if (__builtin_expect(++lcnt == VU1_BATCH_MAX, 0))
+				{
+					sp = lsp; vu1_count = lcnt;
+					vu1_close();
+					tile_emit_setup(ltex0, rgbaq);
+					lsp = sp; lcnt = vu1_count;
+				}
 			}
 			y += dy;
 		}
 	}
+	sp = lsp;
+	vu1_count = lcnt;
 	ps2_gs_stats.tiles += tiles_emitted;
 }
 
@@ -2391,27 +2421,12 @@ bool8 S9xGSDrawBackgroundOffset(int bg, uint8 Zh, uint8 Zl, int VOffOff)
 		unsigned r = n - (q << 6) + q;
 		int tx = (int)(8u + (r << 3));
 		int ty = (int)(8u + (q << 3));
-		int u0_p, du, v0_p, dv;
-		if (Tile & H_FLIP)
-		{
-			u0_p = tx + 7 - l;
-			du = -w;
-		}
-		else
-		{
-			u0_p = tx + l;
-			du = w;
-		}
-		if (Tile & V_FLIP)
-		{
-			v0_p = ty + 7 - line;
-			dv = -dy;
-		}
-		else
-		{
-			v0_p = ty + line;
-			dv = dy;
-		}
+		int hflip = (Tile & H_FLIP) != 0;
+		int vflip = (Tile & V_FLIP) != 0;
+		int u0_p = hflip ? (tx + 7 - l) : (tx + l);
+		int du = hflip ? -w : w;
+		int v0_p = vflip ? (ty + 7 - line) : (ty + line);
+		int dv = vflip ? -dy : dy;
 
 		int cbp = clut0 + ((int)(Tile >> 10) & 7);
 		u64 tex0 = base_tex0 | ((u64)cbp << 37);
