@@ -28,6 +28,7 @@ static unsigned int result[16] __attribute__((aligned(64)));
 
 static bool bound = false;
 static bool brr_bound = false;
+static bool brr_dirty = false;
 static bool core_ready = false;
 static bool enabled = false;
 static char status[64] = "not tried";
@@ -120,6 +121,7 @@ static void backend_upload_brr(uint32_t addr, uint32_t max_size, uint16_t n_lead
 		memcpy(brr_buf + sizeof(*u), brr, brr_bytes);
 		sceSifCallRpc(&brr_client, SNESSPU_CMD_UPLOAD_BRR, SIF_RPC_M_NOWAIT, brr_buf, sizeof(*u) + brr_bytes,
 			      NULL, 0, NULL, NULL);
+		brr_dirty = true;
 		return;
 	}
 	wait_idle();
@@ -136,6 +138,13 @@ static void backend_upload_brr(uint32_t addr, uint32_t max_size, uint16_t n_lead
 static void backend_events(const snesspu_event *ev, unsigned count, uint32_t now)
 {
 	PROF_SCOPE(PROF_IOP);
+	/* Ensure any async IOP BRR transcode + SPU2 DMA from this frame has
+	 * finished before queueing KON events that reference those samples. */
+	if (brr_dirty)
+	{
+		wait_brr_idle();
+		brr_dirty = false;
+	}
 	wait_idle(); /* the buffer is still the previous batch until then */
 	snesspu_batch *b = (snesspu_batch *)event_buf;
 	b->count = count;
