@@ -33,6 +33,7 @@ extern "C" {
 #include "ps2_video.h"
 #include "ps2_controls.h"
 #include "ps2_config.h"
+#include "ps2_watchdog.h"
 #include "ps2_net.h"
 #include "ps2_spu.h"
 #include "ps2_gs.h"
@@ -339,8 +340,11 @@ static void render_list(const char *title, const std::string &subtitle,
 
 	draw_text(1, HELP_ROW, help, col_dim);
 
+	PS2_STAGE("menu: video_frame");
 	ps2_video_frame(GFX.Screen, GFX.RealPPL, MENU_W, MENU_H);
+	PS2_STAGE("menu: video_sync");
 	ps2_video_sync(); /* menu pacing: one step per vblank */
+	ps2_watchdog_kick();
 }
 
 static void keep_visible(int sel, int &top)

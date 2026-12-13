@@ -673,10 +673,13 @@ int main(int argc, char **argv)
 		/* Select+Start: in-game menu. */
 		if ((ps2_pad_held(0) & (PAD_SELECT | PAD_START)) == (PAD_SELECT | PAD_START))
 		{
-			ps2_watchdog_arm(false);
+			PS2_STAGE("pause: sound");
 			ps2_sound_pause();
+			PS2_STAGE("pause: sram");
 			ps2_sram_flush();
+			PS2_STAGE("pause: menu");
 			int action = ps2_menu_pause();
+			ps2_watchdog_arm(false);
 			ps2_renderer_apply();
 			ps2_sound_resume();
 			ps2_watchdog_arm(true);
