@@ -3909,6 +3909,7 @@ bool8 S9xGSBandBlank(void)
 	AD(p, xyz(0, y0, 0), GS_REG_XYZ2);
 	AD(p, xyz(512, y1, 0), GS_REG_XYZ2);
 	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 0), GS_REG_ZBUF);
+	frame_has_gs = true;
 	ps2_gs_stats.gs_bands++;
 	return TRUE;
 }
