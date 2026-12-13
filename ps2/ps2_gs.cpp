@@ -3890,6 +3890,29 @@ void S9xGSBandEnd(void)
 	band_xscale = 1;
 }
 
+/* Forced-blanking band: clear directly in GS VRAM instead of filling
+ * GFX.Screen on the CPU and uploading a software band at frame end. */
+bool8 S9xGSBandBlank(void)
+{
+	if (!enabled || !frame_open || ps2_gs_compare || GFX.DoInterlace)
+		return FALSE;
+	int y0 = (int)GFX.StartY, y1 = (int)GFX.EndY + 1;
+	stream_invalidate_state();
+	u64 *p = ad(10);
+	AD(p, GS_SET_FRAME(vram->target >> 11, 512 / 64, GS_PSM_16, 0), GS_REG_FRAME);
+	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 1), GS_REG_ZBUF);
+	AD(p, GS_SET_XYOFFSET(2048 << 4, 2048 << 4), GS_REG_XYOFFSET);
+	AD(p, GS_SET_SCISSOR(0, 511, y0, y1 - 1), GS_REG_SCISSOR);
+	AD(p, GS_SET_TEST(0, 0, 0, 0, 0, 0, 1, ZTST_ALWAYS), GS_REG_TEST);
+	AD(p, GS_SET_PRIM(6, 0, 0, 0, 0, 0, 0, 0, 0), GS_REG_PRIM);
+	AD(p, GS_SET_RGBAQ(0, 0, 0, 0, 0), GS_REG_RGBAQ);
+	AD(p, xyz(0, y0, 0), GS_REG_XYZ2);
+	AD(p, xyz(512, y1, 0), GS_REG_XYZ2);
+	AD(p, GS_SET_ZBUF(vram->z >> 11, GS_PSMZ_16 & 0xf, 0), GS_REG_ZBUF);
+	ps2_gs_stats.gs_bands++;
+	return TRUE;
+}
+
 /* The band was rendered by the software renderer into GFX.Screen. */
 void S9xGSBandSoftware(void)
 {

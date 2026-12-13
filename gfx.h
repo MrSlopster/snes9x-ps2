@@ -206,6 +206,7 @@ struct COLOR_SUB
  * the Graphics Synthesizer. */
 bool8 S9xGSBandBegin (void);    /* TRUE: the GS draws this band */
 void S9xGSBandEnd (void);
+bool8 S9xGSBandBlank (void);    /* forced-blanking band cleared on GS */
 void S9xGSBandSoftware (void);  /* the band was drawn in software */
 bool8 S9xGSCompareMode (void);  /* draw GS bands in software as well */
 bool8 S9xGSActive (void);       /* the GS renderer is on */

@@ -58,6 +58,7 @@ uint16 S9xGSMode7List[S9X_GS_MODE7_LIST];
 uint32 S9xGSMode7Count;
 bool8 S9xGSBandBegin(void) { return FALSE; }
 void S9xGSBandEnd(void) {}
+bool8 S9xGSBandBlank(void) { return FALSE; }
 void S9xGSBandSoftware(void) {}
 bool8 S9xGSCompareMode(void) { return FALSE; }
 bool8 S9xGSActive(void) { return FALSE; }

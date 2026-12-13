@@ -524,6 +524,18 @@ static inline void RenderScreen (bool8 sub)
 
 void S9xUpdateScreen (void)
 {
+#ifdef _EE
+	GFX.StartY = IPPU.PreviousLine;
+	if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
+		GFX.EndY = PPU.ScreenHeight - 1;
+
+	if (!PPU.ForcedBlanking)
+	{
+		if (IPPU.OBJChanged || IPPU.InterlaceOBJ)
+			SetupOBJ();
+
+		PPU.RangeTimeOver |= GFX.OBJLines[GFX.EndY].RTOFlags;
+#else
 	if (IPPU.OBJChanged || IPPU.InterlaceOBJ)
 		SetupOBJ();
 
@@ -536,6 +548,7 @@ void S9xUpdateScreen (void)
 
 	if (!PPU.ForcedBlanking)
 	{
+#endif
 		// If force blank, may as well completely skip all this. We only did
 		// the OBJ because (AFAWK) the RTO flags are updated even during force-blank.
 
@@ -607,6 +620,10 @@ void S9xUpdateScreen (void)
 	}
 	else
 	{
+#ifdef _EE
+		if (!S9xGSBandBlank())
+		{
+#endif
 		const uint16	black = BUILD_PIXEL(0, 0, 0);
 
 		GFX.S = GFX.Screen + GFX.StartY * GFX.PPL;
@@ -618,6 +635,7 @@ void S9xUpdateScreen (void)
 				GFX.S[x] = black;
 #ifdef _EE
 		S9xGSBandSoftware();
+		}
 #endif
 	}
 

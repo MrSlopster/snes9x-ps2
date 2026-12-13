@@ -106,7 +106,8 @@ static void backend_upload(uint32_t addr, const uint8_t *data, uint32_t size)
 		printf("snesspu: upload %x+%x failed (%d)\n", (unsigned)addr, (unsigned)size, (int)result[0]);
 }
 
-static void backend_upload_brr(uint32_t addr, uint32_t max_size, uint16_t n_lead, uint16_t n_loop, const uint8_t *brr)
+static __attribute__((unused)) void backend_upload_brr(uint32_t addr, uint32_t max_size, uint16_t n_lead,
+						       uint16_t n_loop, const uint8_t *brr)
 {
 	PROF_SCOPE(PROF_IOP);
 	uint32_t brr_bytes = ((uint32_t)n_lead + (uint32_t)n_loop) * 9u;
@@ -155,7 +156,11 @@ static void backend_events(const snesspu_event *ev, unsigned count, uint32_t now
 		      NULL, 0, NULL, NULL);
 }
 
-static const SpuBackend backend = { backend_upload, backend_events, backend_upload_brr };
+/* BRR->ADPCM transcoding runs on the 294.9 MHz EE (via ps2_brr_adpcm.cpp)
+ * rather than the 36.8 MHz IOP R3000A: transcoding a 5 KB sample on IOP
+ * stalls for 80-156 ms when synchronized before KON, whereas EE transcodes
+ * it in ~1-3 ms and IOP only does the <0.1 ms sceSdVoiceTrans SPU2 DMA. */
+static const SpuBackend backend = { backend_upload, backend_events, NULL };
 static const S9xFastSoundSink sink = { spu_core_reset, spu_core_key_on, spu_core_key_off, spu_core_voice,
 				       spu_core_global, spu_core_echo };
 

@@ -21,7 +21,7 @@
  *   0x2000  uint8[8192]  SNES Low WRAM ($0000-$1FFF)
  */
 
-#define JIT_SET_MASK    0x0FFF /* 4096 sets */
+#define JIT_SET_MASK    0x1FFF /* 8192 sets */
 #define MAP_LAST        19
 
 #define SPR_L0_OFF      0x1B00
