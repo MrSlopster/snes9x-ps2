@@ -129,18 +129,14 @@ void SMP::ee_idle_check_tick(int displacement, unsigned cyc) {
 }
 
 #ifdef _MIPS_ARCH_R5900
-void SMP::ee_enter_jit() {
-  bool try_jit = (ps2_smp_jit_enabled != 0);
-  while(clock < 0) {
-    if(try_jit && opcode_cycle == 0 && clock < -16) {
-      if(ps2_smp_jit_exec()) {
-        if(clock >= 0) return;
-        continue;
-      }
-      try_jit = false;
-    }
-    op_step();
+bool SMP::ee_enter_jit() {
+  while(clock < -16) {
+    if(!ps2_smp_jit_exec())
+      return false;
+    if(clock >= 0)
+      return true;
   }
+  return clock >= 0;
 }
 #endif
 
@@ -159,9 +155,9 @@ void SMP::ee_enter() {
     } while(opcode_cycle != 0);
   }
 #ifdef _MIPS_ARCH_R5900
-  if(__builtin_expect(ps2_smp_jit_enabled != 0 || ps2_smp_jit_stat_blocks != 0, 0)) {
-    ee_enter_jit();
-    return;
+  if(__builtin_expect(ps2_smp_jit_enabled != 0, 1)) {
+    if(ee_enter_jit())
+      return;
   }
 #endif
 

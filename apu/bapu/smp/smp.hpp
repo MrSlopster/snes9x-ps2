@@ -143,7 +143,7 @@ public:
   __attribute__((noinline)) void ee_write_slow_tick(uint16 addr, uint8 data, unsigned cyc);
   __attribute__((noinline)) void ee_idle_check_tick(int displacement, unsigned cyc);
 #ifdef _MIPS_ARCH_R5900
-  __attribute__((noinline, cold)) void ee_enter_jit();
+  __attribute__((noinline)) bool ee_enter_jit();
 #endif
 #else
   debugvirtual alwaysinline uint8 op_read(uint16 addr);

@@ -14,11 +14,10 @@ extern "C" {
 #include "apu/bapu/snes/snes.hpp"
 #include "ps2_smp_jit.h"
 
-/* Disabled by default (opt-in via smp_jit=1 in ps2.cfg): on the R5900's
- * 16 KB I-cache, SMP::ee_enter() at -Os (~12 KB active code) stays cache-warm
- * across 32-scanline batches, whereas 700+ compiled SPC700 blocks (~187 KB)
- * execute ~1x per batch and add I$/D$ capacity misses on real hardware. */
-int ps2_smp_jit_enabled = 0;
+/* Enabled by default (opt-out via smp_jit=0 in ps2.cfg): bit-exact SPC700
+ * dynamic recompiler with fast-loop fallback in SMP::ee_enter() for IPL ROM
+ * and short tail batches. */
+int ps2_smp_jit_enabled = 1;
 uint32_t ps2_smp_jit_stat_blocks = 0;
 uint32_t ps2_smp_jit_stat_bytes = 0;
 uint32_t ps2_smp_jit_stat_resets = 0;
@@ -2138,7 +2137,7 @@ bool ps2_smp_jit_exec(void)
 
 	uint16_t pc0 = s.regs.pc;
 	bool ipl_en = s.status.iplrom_enable;
-	if (!smp_pc_compilable(pc0, ipl_en))
+	if (ipl_en || !smp_pc_compilable(pc0, false))
 		return false;
 
 	uint8_t psw0 = (uint8_t)(unsigned)s.regs.p;

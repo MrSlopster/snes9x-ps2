@@ -148,8 +148,8 @@ bool ps2_config_save(void)
 		fprintf(f, "psamp_all=1\n");
 	if (!ps2_jit_enabled)
 		fprintf(f, "jit=0\n");
-	if (ps2_smp_jit_enabled)
-		fprintf(f, "smp_jit=1\n");
+	if (!ps2_smp_jit_enabled)
+		fprintf(f, "smp_jit=0\n");
 	fclose(f);
 	return true;
 }
