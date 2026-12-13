@@ -103,6 +103,12 @@ static void watchdog_thread(void *)
 		snprintf(more, sizeof(more), "WATCHDOG earlier pcs: %08x %08x %08x %08x %08x %08x", extra_epc[0], extra_epc[1],
 			 extra_epc[2], extra_epc[3], extra_epc[4], extra_epc[5]);
 		printf("%s\n", more);
+		char hw[160];
+		snprintf(hw, sizeof(hw), "WATCHDOG hw: csr=%08x gif_chcr=%08x vif1_chcr=%08x vif1_stat=%08x gif_stat=%08x",
+			 *(volatile unsigned int *)0x12001000u, *(volatile unsigned int *)0x1000A000u,
+			 *(volatile unsigned int *)0x10009000u, *(volatile unsigned int *)0x10003C00u,
+			 *(volatile unsigned int *)0x10003020u);
+		printf("%s\n", hw);
 		if (ps2_net_ready())
 		{
 			/* UDP: say it more than once */

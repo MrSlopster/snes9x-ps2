@@ -278,7 +278,9 @@ static void fill_buffer(int target, int r, int g, int b)
 
 	dma_channel_send_normal(DMA_CHANNEL_GIF, solid_packet->data, q - solid_packet->data, 0, 0);
 	dma_wait_fast();
-	draw_wait_finish();
+	while (!(*GS_REG_CSR & 2))
+		;
+	*GS_REG_CSR = 2;
 }
 
 static qword_t *present_commands(qword_t *q, int target, int width, int height);
@@ -495,6 +497,7 @@ void ps2_video_frame(const unsigned short *src, int src_pitch, int width, int he
 		src_pitch = upload_w;
 	}
 
+	PS2_STAGE("vf: settle");
 	int target = acquire_back_buffer();
 	qword_t *q = frame_packet->data;
 
@@ -542,6 +545,7 @@ void ps2_video_frame(const unsigned short *src, int src_pitch, int width, int he
 	/* Never fire GIF Path 3 while VIF1/VU1 (Path 1/2) is still draining. */
 	if (gs_layout)
 	{
+		PS2_STAGE("vf: vif1");
 		dma_channel_wait(DMA_CHANNEL_VIF1, 0);
 #ifdef _MIPS_ARCH_R5900
 		while ((*(volatile u32 *)0x10003C00u) & 0x1F00000Fu)
@@ -551,13 +555,16 @@ void ps2_video_frame(const unsigned short *src, int src_pitch, int width, int he
 	/* Clear any stale FINISH bit before sending the GIF chain. */
 	*GS_REG_CSR = 2;
 	FlushCache(0);
+	PS2_STAGE("vf: gif_dma");
 	dma_channel_send_chain(DMA_CHANNEL_GIF, frame_packet->data, q - frame_packet->data, 0, 0);
 
 	/* The DMA reads GFX.Screen in place: the core must not render the next
 	 * frame until it is done. Wait for GIF DMA and GS FINISH, then clear
 	 * CSR.FINISH so a subsequent async GS frame never sees a stale FINISH. */
 	dma_channel_wait(DMA_CHANNEL_GIF, 0);
-	draw_wait_finish();
+	PS2_STAGE("vf: finish");
+	while (!(*GS_REG_CSR & 2))
+		;
 	*GS_REG_CSR = 2;
 
 	present(target);
@@ -682,5 +689,11 @@ void ps2_video_sync(void)
 {
 	if (!video_ready)
 		return;
-	graph_wait_vsync();
+	/* Do NOT call ps2sdk's graph_wait_vsync(): it does a read-modify-write
+	 * on GS_REG_CSR (ld/or/sd), which writes 1 back to bit 1 (FINISH) if
+	 * set and silently clears it, deadlocking ps2_video_settle(). Write
+	 * ONLY bit 3 (VSINT) to acknowledge vsync without touching FINISH. */
+	*GS_REG_CSR = 8;
+	while (!(*GS_REG_CSR & 8))
+		;
 }

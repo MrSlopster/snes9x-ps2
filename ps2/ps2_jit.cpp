@@ -208,7 +208,7 @@ static const JitEntry *jit_insert(uint32 tag, void *code, int32 max_cyc)
 }
 
 static uint8 wram_page_hits[128];
-static uint8 wram_block_quarantined[32];
+static uint8 wram_page_quarantined[128];
 static bool low_wram_code_armed = false;
 
 static inline bool jit_is_low_wram_blk(uint32 blk)
@@ -239,7 +239,7 @@ static void jit_rebuild_rom_bitmap(void)
 		for (uint32 k = 0; k < 32; k++)
 		{
 			uint32 b = 0x7E0u + k;
-			if (!wram_block_quarantined[k] && Memory.BlockIsRAM[b] &&
+			if (Memory.BlockIsRAM[b] &&
 			    Memory.Map[b] >= (uint8 *)CMemory::MAP_LAST)
 				rom_bits[b >> 5] |= (1u << (b & 31));
 		}
@@ -250,7 +250,7 @@ static void jit_rebuild_rom_bitmap(void)
 			for (uint32 k = 0; k < 2u; k++)
 			{
 				uint32 b = (bank << 4) | k;
-				if (!wram_block_quarantined[k] && Memory.BlockIsRAM[b] &&
+				if (Memory.BlockIsRAM[b] &&
 				    Memory.Map[b] >= (uint8 *)CMemory::MAP_LAST)
 					rom_bits[b >> 5] |= (1u << (b & 31));
 			}
@@ -265,7 +265,11 @@ extern "C" void ps2_jit_wram_write_hit(uint32 page)
 	if (!wcode[page])
 		return;
 	if (++wram_page_hits[page] >= 4)
-		wram_block_quarantined[page >> 2] = 1;
+	{
+		if (!wram_page_quarantined[page])
+			printf("JIT: quarantining WRAM page %u\n", (unsigned)page);
+		wram_page_quarantined[page] = 1;
+	}
 	ps2_jit_reset();
 }
 
@@ -278,13 +282,13 @@ extern "C" void ps2_jit_wram_write_hit_addr16(uint32 addr24)
 	if (wcode[p0])
 	{
 		if (++wram_page_hits[p0] >= 4)
-			wram_block_quarantined[p0 >> 2] = 1;
+			wram_page_quarantined[p0] = 1;
 		dirty = true;
 	}
 	if (p1 != p0 && wcode[p1])
 	{
 		if (++wram_page_hits[p1] >= 4)
-			wram_block_quarantined[p1 >> 2] = 1;
+			wram_page_quarantined[p1] = 1;
 		dirty = true;
 	}
 	if (dirty)
@@ -336,7 +340,7 @@ void ps2_jit_reset(void)
 void ps2_jit_full_reset(void)
 {
 	memset(wram_page_hits, 0, sizeof(wram_page_hits));
-	memset(wram_block_quarantined, 0, sizeof(wram_block_quarantined));
+	memset(wram_page_quarantined, 0, sizeof(wram_page_quarantined));
 	low_wram_code_armed = false;
 	ps2_gsu_jit_reset();
 	ps2_sa1_jit_reset();
@@ -1866,11 +1870,13 @@ struct JitCtx
 static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 {
 	{
-		uint32 entry_blk = ((ICPU.ShiftedPB | Registers.PCw) >> MEMMAP_SHIFT) & 0xFFFu;
+		uint32 pbpc = ICPU.ShiftedPB | Registers.PCw;
+		uint32 entry_blk = (pbpc >> MEMMAP_SHIFT) & 0xFFFu;
 		if (jit_is_low_wram_blk(entry_blk))
 		{
-			/* Never compile page 0 ($0000-$00FF: direct page). */
-			if ((Registers.PCw & 0x1FFFu) < 0x0100u)
+			uint32 a13 = Registers.PCw & 0x1FFFu;
+			/* Never compile page 0 ($0000-$00FF: direct page) or a quarantined 1 KB page. */
+			if (a13 < 0x0100u || wram_page_quarantined[a13 >> 10])
 				return NULL;
 			/* First Low-WRAM block compiled for this ROM: arm stack SMC guards
 			 * and reset existing blocks once so every push checks SPR_WRAM_CODE. */
@@ -1879,6 +1885,10 @@ static const JitEntry *compile_block(uint32 tag, uint32 key_hi)
 				low_wram_code_armed = true;
 				ps2_jit_reset();
 			}
+		}
+		else if ((pbpc >> 17) == 0x3Fu && wram_page_quarantined[(pbpc >> 10) & 0x7Fu])
+		{
+			return NULL;
 		}
 	}
 
