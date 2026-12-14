@@ -110,12 +110,26 @@ void ps2_iop_init(const char *argv0)
 	if (sio2 && LOAD_IRX(mcman))
 		LOAD_IRX(mcserv);
 
-	/* Pads (mtapman before padman: padman uses the multitap ports). */
-	mtap_ok = sio2 && LOAD_IRX(mtapman);
-	pad_ok = sio2 && LOAD_IRX(padman);
-
-	/* MMCE (SD2PSX / MemCard PRO2): hooks sio2man, exposes mmce0:/mmce1:. */
+	/* MMCE (SD2PSX / MemCard PRO2): hooks sio2man, exposes mmce0:/mmce1:.
+	 * Probe presence before loading mtapman or mx4sio_bd: both also hook
+	 * sio2man and poll SIO2 in background threads, which collides with
+	 * mmceman during heavy mmce0:/mmce1: I/O and deadlocks padman. */
 	mmce_ok = sio2 && LOAD_IRX(mmceman);
+	bool has_mmce = mmce_ok &&
+			(fileXioDevctl("mmce0:/", 0x1, NULL, 0, NULL, 0) >= 0 ||
+			 fileXioDevctl("mmce1:/", 0x1, NULL, 0, NULL, 0) >= 0);
+
+	/* Pads (mtapman before padman when no MMCE is present). */
+	if (has_mmce)
+	{
+		printf("IOP: MMCE detected, skipping mtapman and mx4sio_bd to avoid SIO2 conflict\n");
+		mtap_ok = false;
+	}
+	else
+	{
+		mtap_ok = sio2 && LOAD_IRX(mtapman);
+	}
+	pad_ok = sio2 && LOAD_IRX(padman);
 
 	/* Audio */
 	audio_ok = LOAD_IRX(libsd) && LOAD_IRX(audsrv);
@@ -125,7 +139,7 @@ void ps2_iop_init(const char *argv0)
 	/* Block Device Manager + FatFS (shared by USB mass storage and MX4SIO). */
 	bool bdm_ok = LOAD_IRX(bdm) && LOAD_IRX(bdmfs_fatfs);
 	bool usb = bdm_ok && LOAD_IRX(usbd) && LOAD_IRX(usbmass_bd);
-	mx4sio_ok = sio2 && bdm_ok && LOAD_IRX(mx4sio_bd);
+	mx4sio_ok = !has_mmce && sio2 && bdm_ok && LOAD_IRX(mx4sio_bd);
 
 	/* USB/MX4SIO enumeration and FAT mount are asynchronous: give storage up
 	 * to ~2 s to show up before the base-dir probe runs. */
