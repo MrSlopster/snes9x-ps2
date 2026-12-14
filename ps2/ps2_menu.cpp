@@ -40,6 +40,7 @@ extern "C" {
 #include "ps2_jit.h"
 #include "ps2_smp_jit.h"
 #include "ps2_dirs.h"
+#include "ps2_mmce.h"
 #include "fscompat.h"
 #include "snapshot.h"
 #include "cpuexec.h"
@@ -183,10 +184,19 @@ static void list_devices(std::vector<Entry> &out)
 	out.clear();
 	char path[16];
 
-	/* bdm numbers USB drives mass0:, mass1:, ... */
+	/* bdm numbers USB and MX4SIO drives mass0:, mass1:, ... */
 	for (int i = 0; i < 4; i++)
 	{
 		snprintf(path, sizeof(path), "mass%d:/", i);
+		if (dir_exists(path))
+			out.push_back({ path, true });
+	}
+	/* MMCE (SD2PSX / MemCard PRO2) SD card slots */
+	for (int i = 0; i < 2; i++)
+	{
+		if (!ps2_mmce_present(i))
+			continue;
+		snprintf(path, sizeof(path), "mmce%d:/", i);
 		if (dir_exists(path))
 			out.push_back({ path, true });
 	}
@@ -376,6 +386,12 @@ static const char *filter_names[PS2_FILTER_COUNT] = { "Smooth", "Sharp" };
 static const char *overlay_names[PS2_OVERLAY_COUNT] = { "Off", "FPS", "Profiler", "Profiler+PMC" };
 static const char *sound_names[PS2_SOUND_COUNT] = { "Off", "Accurate", "Fast (SPU2 voices)" };
 static const char *renderer_names[PS2_RENDERER_COUNT] = { "Software", "GS", "GS + check vs software (slow)" };
+static const char *storage_names[PS2_STORAGE_COUNT] = {
+	"Auto (same device)", "Memory Card 1 (mc0:)", "Memory Card 2 (mc1:)"
+};
+static const char *mmce_gameid_names[PS2_MMCE_GAMEID_COUNT] = {
+	"Off", "Per-ROM (SNES-CRC)", "Single App (SNES9X)"
+};
 
 enum
 {
@@ -390,6 +406,8 @@ enum
 	SET_SMP_JIT,
 	SET_IDLE_SKIP,
 	SET_BROWSER,
+	SET_STORAGE,
+	SET_MMCE_GAMEID,
 	SET_NETLOG,
 	SET_DEFAULTS,
 	SET_BACK,
@@ -438,7 +456,7 @@ static bool confirm_video_mode(int old_mode)
 	return false;
 }
 
-void ps2_menu_settings(void)
+static void run_settings_menu(bool in_game)
 {
 	init_colours();
 	wait_release();
@@ -467,6 +485,12 @@ void ps2_menu_settings(void)
 		rows[SET_SMP_JIT] = { "Audio JIT (SPC700)", ps2_smp_jit_enabled ? "< On >" : "< Off >", col_text };
 		rows[SET_IDLE_SKIP] = { "Idle loop skip", ps2_cfg.idle_skip ? "< On >" : "< Off >", col_text };
 		rows[SET_BROWSER] = { "ROM browser", ps2_cfg.show_recent ? "< Recent ROMs >" : "< Folder >", col_text };
+		rows[SET_STORAGE] = { "Save storage", std::string("< ") + storage_names[ps2_cfg.save_storage] + " >", col_text };
+		rows[SET_MMCE_GAMEID] = { "MMCE GameID",
+					  ps2_cfg.save_storage == PS2_STORAGE_AUTO
+						  ? "< Off (needs MC storage) >"
+						  : std::string("< ") + mmce_gameid_names[ps2_cfg.mmce_gameid] + " >",
+					  ps2_cfg.save_storage == PS2_STORAGE_AUTO ? col_dim : col_text };
 		rows[SET_NETLOG] = { "Network log", !ps2_cfg.netlog ? "< Off >" : ps2_net_ready() ? "< On >" : "< On (not connected) >", col_text };
 		rows[SET_DEFAULTS] = { "Reset to defaults", "", col_dir };
 		rows[SET_BACK] = { "Back", "", col_dir };
@@ -547,6 +571,77 @@ void ps2_menu_settings(void)
 			case SET_BROWSER:
 				ps2_cfg.show_recent = !ps2_cfg.show_recent;
 				break;
+			case SET_STORAGE:
+			{
+				if (in_game && ps2_mmce_gameid_active())
+				{
+					status = "Change storage from ROM browser (MMCE VMC active)";
+					status_err = true;
+					break;
+				}
+				int next = wrap(ps2_cfg.save_storage + dir, 0, PS2_STORAGE_COUNT - 1);
+				if (ps2_mmce_gameid_active() && next != ps2_cfg.save_storage)
+					ps2_mmce_reset_active();
+				if (next != PS2_STORAGE_AUTO && ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_APP)
+				{
+					int slot = (next == PS2_STORAGE_MC1) ? 1 : 0;
+					ps2_mmce_set_gameid(slot, "SNES9X");
+				}
+				if (ps2_dirs_set_storage(next))
+				{
+					ps2_cfg.save_storage = next;
+					if (in_game)
+						ps2_dirs_rom_loaded();
+				}
+				else
+				{
+					status = "Memory card not found or not writable";
+					status_err = true;
+				}
+				break;
+			}
+			case SET_MMCE_GAMEID:
+			{
+				if (ps2_cfg.save_storage == PS2_STORAGE_AUTO)
+				{
+					status = "Select Memory Card storage first";
+					status_err = true;
+					break;
+				}
+				if (in_game)
+				{
+					status = "Change MMCE GameID from ROM browser";
+					status_err = true;
+					break;
+				}
+				int next = wrap(ps2_cfg.mmce_gameid + dir, 0, PS2_MMCE_GAMEID_COUNT - 1);
+				int slot = (ps2_cfg.save_storage == PS2_STORAGE_MC1) ? 1 : 0;
+				ps2_cfg.mmce_gameid = next;
+				if (next == PS2_MMCE_GAMEID_APP)
+				{
+					if (ps2_mmce_set_gameid(slot, "SNES9X"))
+						ps2_dirs_set_storage(ps2_cfg.save_storage);
+					else
+					{
+						status = "No MMCE detected in selected MC slot";
+						status_err = true;
+					}
+				}
+				else
+				{
+					if (ps2_mmce_gameid_active())
+					{
+						ps2_mmce_reset_active();
+						ps2_dirs_set_storage(ps2_cfg.save_storage);
+					}
+					if (next == PS2_MMCE_GAMEID_PER_ROM && !ps2_mmce_present(slot))
+					{
+						status = "Note: no MMCE detected in selected MC slot";
+						status_err = true;
+					}
+				}
+				break;
+			}
 			case SET_NETLOG:
 				ps2_cfg.netlog = !ps2_cfg.netlog;
 				if (ps2_cfg.netlog && !ps2_net_start())
@@ -561,9 +656,22 @@ void ps2_menu_settings(void)
 					int old_mode = ps2_cfg.video_mode;
 					int old_jit = ps2_jit_enabled;
 					int old_smp_jit = ps2_smp_jit_enabled;
+					int keep_storage = ps2_cfg.save_storage;
+					int keep_gid = ps2_cfg.mmce_gameid;
 					ps2_config_defaults();
 					ps2_cfg.last_dir = keep_dir;
 					ps2_cfg.recent_roms = keep_recent;
+					if (in_game && ps2_mmce_gameid_active())
+					{
+						ps2_cfg.save_storage = keep_storage;
+						ps2_cfg.mmce_gameid = keep_gid;
+					}
+					else
+					{
+						if (ps2_mmce_gameid_active())
+							ps2_mmce_reset_active();
+						ps2_dirs_set_storage(ps2_cfg.save_storage);
+					}
 					if (ps2_jit_enabled != old_jit)
 						ps2_jit_reset();
 					if (ps2_smp_jit_enabled != old_smp_jit)
@@ -593,6 +701,11 @@ void ps2_menu_settings(void)
 		printf("settings: not saved\n");
 	}
 	wait_release();
+}
+
+void ps2_menu_settings(void)
+{
+	run_settings_menu(false);
 }
 
 /* ---- in-game menu ------------------------------------------------- */
@@ -667,7 +780,7 @@ int ps2_menu_pause(void)
 				wait_release();
 				return PS2_PAUSE_RESUME;
 			case PAUSE_ITEM_SETTINGS:
-				ps2_menu_settings();
+				run_settings_menu(true);
 				break;
 			case PAUSE_ITEM_ROM:
 				wait_release();

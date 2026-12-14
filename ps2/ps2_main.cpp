@@ -26,6 +26,7 @@
 
 #include "display.h"
 #include "ps2_dirs.h"
+#include "ps2_mmce.h"
 #include "ps2_controls.h"
 #include "ps2_iop.h"
 #include "ps2_menu.h"
@@ -636,12 +637,32 @@ int main(int argc, char **argv)
 
 	S9xDeleteCheats();
 	S9xCheatsEnable();
-	ps2_menu_status("Loading", Memory.ROMFilename.c_str(), "Loading save data...");
-	ps2_dirs_rom_loaded();
 	if (!cli_batch)
 	{
 		ps2_config_add_recent(rom_path);
 		ps2_config_save();
+		if (ps2_cfg.save_storage != PS2_STORAGE_AUTO && ps2_cfg.mmce_gameid != PS2_MMCE_GAMEID_OFF)
+		{
+			int slot = (ps2_cfg.save_storage == PS2_STORAGE_MC1) ? 1 : 0;
+			if (ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_PER_ROM)
+			{
+				char gid[32];
+				snprintf(gid, sizeof(gid), "SNES-%08X", (unsigned)Memory.ROMCRC32);
+				ps2_menu_status("MMCE", gid, "Switching virtual memory card...");
+				if (ps2_mmce_set_gameid(slot, gid))
+					ps2_dirs_ensure_subdirs(ps2_base_dir());
+			}
+			else if (ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_APP)
+			{
+				if (ps2_mmce_set_gameid(slot, "SNES9X"))
+					ps2_dirs_ensure_subdirs(ps2_base_dir());
+			}
+		}
+	}
+	ps2_menu_status("Loading", Memory.ROMFilename.c_str(), "Loading save data...");
+	ps2_dirs_rom_loaded();
+	if (!cli_batch)
+	{
 		Memory.LoadSRAM(ps2_sram_load_path().c_str());
 		ps2_sram_mark_clean();
 	}
@@ -735,6 +756,13 @@ int main(int argc, char **argv)
 	bool saved = ps2_sram_save(&save_err);
 	if (!saved)
 		ps2_log_storage("SRAM save FAILED", save_err);
+
+	if (ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_PER_ROM && ps2_mmce_gameid_active())
+	{
+		ps2_menu_status("MMCE", "Boot card", "Restoring default memory card...");
+		ps2_mmce_reset_active();
+		ps2_config_flush_deferred();
+	}
 
 	if (!load_other)
 		break;

@@ -32,6 +32,22 @@ enum
 	PS2_RENDERER_COUNT
 };
 
+enum
+{
+	PS2_STORAGE_AUTO = 0, /* boot/ROM device when writable, else MC */
+	PS2_STORAGE_MC0,      /* Memory Card 1 (mc0:/snes9x) */
+	PS2_STORAGE_MC1,      /* Memory Card 2 (mc1:/snes9x) */
+	PS2_STORAGE_COUNT
+};
+
+enum
+{
+	PS2_MMCE_GAMEID_OFF = 0,
+	PS2_MMCE_GAMEID_PER_ROM, /* SNES-<CRC32> VMC per game */
+	PS2_MMCE_GAMEID_APP,     /* single SNES9X VMC for all config/saves/states */
+	PS2_MMCE_GAMEID_COUNT
+};
+
 struct Ps2Config
 {
 	int video_mode;   /* PS2_VIDEO_* */
@@ -40,6 +56,8 @@ struct Ps2Config
 	int overlay;      /* PS2_OVERLAY_* */
 	int sound;        /* PS2_SOUND_* */
 	int renderer;     /* PS2_RENDERER_* */
+	int save_storage; /* PS2_STORAGE_* */
+	int mmce_gameid;  /* PS2_MMCE_GAMEID_* */
 	bool gs_compare;  /* debug: check the GS renderer against software every frame */
 	bool netlog;            /* UDP log over the network adapter */
 	bool idle_skip;         /* exact 65816 idle-loop skipping (ps2_idle.cpp) */
@@ -60,6 +78,8 @@ bool ps2_config_set_kv(const char *key, const char *val);
 /* Missing file or unknown keys keep the defaults. */
 void ps2_config_load(void);
 bool ps2_config_save(void);
+/* Flush any config save deferred while a per-ROM MMCE VMC was mounted. */
+void ps2_config_flush_deferred(void);
 
 /* Push frameskip / overlay / sound into the core and the profiler. */
 void ps2_config_apply_core(void);

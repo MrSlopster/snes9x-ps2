@@ -41,13 +41,13 @@ EE_LIBS += -ldebug -lps2ip -lnetman -lpatches -lstdc++ -lgraph -ldraw -ldma -lpa
 VPATH = .. ../apu ../apu/bapu/dsp ../apu/bapu/smp ../unzip ../filter ../jma
 
 # IOP drivers embedded in the ELF (loaded by ps2_iop.cpp).
-IRX_MODULES = iomanX fileXio sio2man mcman mcserv padman mtapman libsd audsrv \
-	usbd bdm bdmfs_fatfs usbmass_bd ps2dev9 netman smap
+IRX_MODULES = iomanX fileXio sio2man mcman mcserv padman mtapman mmceman libsd audsrv \
+	usbd bdm bdmfs_fatfs usbmass_bd mx4sio_bd ps2dev9 netman smap
 # ... and the port's own sound module, built here (snesspu/).
 IRX_OBJS = $(IRX_MODULES:%=irx_%.o) irx_snesspu.o
 
 EE_OBJS = \
-	$(IRX_OBJS) ps2_iop.o \
+	$(IRX_OBJS) ps2_iop.o ps2_mmce.o \
 	ps2_main.o ps2_menu.o ps2_config.o ps2_rom.o ps2_prof.o ps2_net.o \
 	ps2_jit.o ps2_jit_asm.o cpuexec.o ps2_sa1_jit_asm.o ps2_gsu_jit_asm.o ps2_idle.o \
 	ps2_smp_jit.o ps2_smp_jit_asm.o ps2_watchdog.o ps2_spad.o ps2_vu1_tiles_bin.o ps2_gs.o ps2_spu.o ps2_spu_core.o ps2_brr_adpcm.o ps2_video.o ps2_controls.o ps2_input_map.o ps2_dirs.o s9x_sound_driver_audsrv.o \

@@ -9,7 +9,13 @@ void ps2_dirs_init(const char *argv0);
  * ps2_dirs.cpp), which may be the memory card when the boot device cannot
  * be written. */
 const char *ps2_base_dir(void);
+const char *ps2_default_base_dir(void);
 bool ps2_base_writable(void);
+/* Switch writable storage target (PS2_STORAGE_AUTO / MC0 / MC1).
+ * Returns false if the requested memory card is missing or not writable. */
+bool ps2_dirs_set_storage(int mode);
+/* Ensure base dir and all Snes9x subdirectories exist on dir. */
+void ps2_dirs_ensure_subdirs(const char *dir);
 /* Where ROMs are looked for first (<device the ELF came from>/snes9x). */
 const char *ps2_rom_base_dir(void);
 

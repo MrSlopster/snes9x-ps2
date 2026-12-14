@@ -9,6 +9,7 @@
 
 #include "ps2_config.h"
 #include "ps2_dirs.h"
+#include "ps2_mmce.h"
 #include "ps2_video.h"
 #include "ps2_prof.h"
 #include "ps2_idle.h"
@@ -19,6 +20,8 @@
 Ps2Config ps2_cfg;
 int ps2_bench_frames = 0;
 bool ps2_bench_mode = false;
+
+static bool config_deferred = false;
 
 static std::string config_path(void)
 {
@@ -40,6 +43,8 @@ void ps2_config_defaults(void)
 	ps2_cfg.sound = PS2_SOUND_FAST;
 	ps2_cfg.netlog = false;
 	ps2_cfg.renderer = PS2_RENDERER_GS;
+	ps2_cfg.save_storage = PS2_STORAGE_AUTO;
+	ps2_cfg.mmce_gameid = PS2_MMCE_GAMEID_OFF;
 	ps2_cfg.gs_compare = false;
 	ps2_cfg.idle_skip = true;
 	ps2_cfg.dump_frames = false;
@@ -85,6 +90,10 @@ bool ps2_config_set_kv(const char *key, const char *val)
 		ps2_cfg.sound = (n >= 0 && n < PS2_SOUND_COUNT) ? n : PS2_SOUND_ACCURATE;
 	else if (!strcmp(key, "renderer"))
 		ps2_cfg.renderer = (n >= 0 && n < PS2_RENDERER_COUNT) ? n : PS2_RENDERER_SOFTWARE;
+	else if (!strcmp(key, "save_storage"))
+		ps2_cfg.save_storage = clamp(n, 0, PS2_STORAGE_COUNT - 1);
+	else if (!strcmp(key, "mmce_gameid"))
+		ps2_cfg.mmce_gameid = clamp(n, 0, PS2_MMCE_GAMEID_COUNT - 1);
 	else if (!strcmp(key, "gs_compare"))
 		ps2_cfg.gs_compare = n != 0;
 	else if (!strcmp(key, "gs_defer"))
@@ -132,13 +141,11 @@ bool ps2_config_set_kv(const char *key, const char *val)
 	return true;
 }
 
-void ps2_config_load(void)
+static bool load_config_file(const std::string &path)
 {
-	ps2_config_defaults();
-
-	FILE *f = fopen(config_path().c_str(), "r");
+	FILE *f = fopen(path.c_str(), "r");
 	if (!f)
-		return;
+		return false;
 
 	char line[512];
 	while (fgets(line, sizeof(line), f))
@@ -151,17 +158,15 @@ void ps2_config_load(void)
 		ps2_config_set_kv(line, eq + 1);
 	}
 	fclose(f);
-	printf("config: loaded %s\n", config_path().c_str());
+	printf("config: loaded %s\n", path.c_str());
+	return true;
 }
 
-bool ps2_config_save(void)
+static bool write_config_file(const std::string &path)
 {
-	FILE *f = fopen(config_path().c_str(), "w");
+	FILE *f = fopen(path.c_str(), "w");
 	if (!f)
-	{
-		printf("config: cannot write %s\n", config_path().c_str());
 		return false;
-	}
 
 	fprintf(f, "# Snes9x PS2 settings\n");
 	fprintf(f, "video_mode=%d\n", ps2_cfg.video_mode);
@@ -170,6 +175,8 @@ bool ps2_config_save(void)
 	fprintf(f, "show_fps=%d\n", ps2_cfg.overlay);
 	fprintf(f, "sound=%d\n", ps2_cfg.sound);
 	fprintf(f, "renderer=%d\n", ps2_cfg.renderer);
+	fprintf(f, "save_storage=%d\n", ps2_cfg.save_storage);
+	fprintf(f, "mmce_gameid=%d\n", ps2_cfg.mmce_gameid);
 	fprintf(f, "gs_defer=%d\n", ps2_gs_defer ? 1 : 0);
 	fprintf(f, "jit=%d\n", ps2_jit_enabled ? 1 : 0);
 	fprintf(f, "smp_jit=%d\n", ps2_smp_jit_enabled ? 1 : 0);
@@ -189,6 +196,88 @@ bool ps2_config_save(void)
 		fprintf(f, "psamp_all=1\n");
 	fclose(f);
 	return true;
+}
+
+void ps2_config_load(void)
+{
+	ps2_config_defaults();
+	config_deferred = false;
+
+	std::string loaded_from;
+	std::string def_path = std::string(ps2_default_base_dir()) + "/ps2.cfg";
+	if (load_config_file(def_path))
+		loaded_from = def_path;
+	else if (load_config_file("mc0:/snes9x/ps2.cfg"))
+		loaded_from = "mc0:/snes9x/ps2.cfg";
+	else if (load_config_file("mc1:/snes9x/ps2.cfg"))
+		loaded_from = "mc1:/snes9x/ps2.cfg";
+	else
+		return;
+
+	if (ps2_cfg.save_storage != PS2_STORAGE_AUTO)
+	{
+		int slot = (ps2_cfg.save_storage == PS2_STORAGE_MC1) ? 1 : 0;
+		if (ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_APP)
+			ps2_mmce_set_gameid(slot, "SNES9X");
+
+		if (ps2_dirs_set_storage(ps2_cfg.save_storage))
+		{
+			std::string active_path = config_path();
+			if (active_path != loaded_from)
+			{
+				/* Authoritative config lives on the selected memory card. */
+				int keep_storage = ps2_cfg.save_storage;
+				int keep_gid = ps2_cfg.mmce_gameid;
+				if (load_config_file(active_path))
+				{
+					/* Preserve the requested MC target if the MC copy predates it. */
+					if (ps2_cfg.save_storage == PS2_STORAGE_AUTO)
+						ps2_cfg.save_storage = keep_storage;
+					if (keep_gid == PS2_MMCE_GAMEID_APP && ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_OFF)
+						ps2_cfg.mmce_gameid = keep_gid;
+				}
+			}
+		}
+		else
+		{
+			printf("config: requested MC slot unavailable, staying on %s\n", ps2_base_dir());
+		}
+	}
+}
+
+bool ps2_config_save(void)
+{
+	/* While a per-ROM MMCE VMC is mounted, mcX: does not hold the boot
+	 * ps2.cfg; defer the write until the boot VMC is restored. */
+	if (ps2_cfg.mmce_gameid == PS2_MMCE_GAMEID_PER_ROM && ps2_mmce_gameid_active())
+	{
+		config_deferred = true;
+		return true;
+	}
+
+	std::string active = config_path();
+	if (!write_config_file(active))
+	{
+		printf("config: cannot write %s\n", active.c_str());
+		return false;
+	}
+	config_deferred = false;
+
+	/* Keep a bootstrap copy on the default boot device when saving to MC so
+	 * the next cold boot immediately redirects to the selected MC / App VMC. */
+	if (ps2_cfg.save_storage != PS2_STORAGE_AUTO)
+	{
+		std::string def_path = std::string(ps2_default_base_dir()) + "/ps2.cfg";
+		if (def_path != active)
+			write_config_file(def_path);
+	}
+	return true;
+}
+
+void ps2_config_flush_deferred(void)
+{
+	if (config_deferred)
+		ps2_config_save();
 }
 
 void ps2_config_apply_core(void)

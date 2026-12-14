@@ -40,6 +40,7 @@ DECLARE_IRX(mcman)
 DECLARE_IRX(mcserv)
 DECLARE_IRX(padman)
 DECLARE_IRX(mtapman)
+DECLARE_IRX(mmceman)
 DECLARE_IRX(libsd)
 DECLARE_IRX(audsrv)
 DECLARE_IRX(snesspu)
@@ -47,6 +48,7 @@ DECLARE_IRX(usbd)
 DECLARE_IRX(bdm)
 DECLARE_IRX(bdmfs_fatfs)
 DECLARE_IRX(usbmass_bd)
+DECLARE_IRX(mx4sio_bd)
 DECLARE_IRX(ps2dev9)
 DECLARE_IRX(netman)
 DECLARE_IRX(smap)
@@ -55,6 +57,8 @@ DECLARE_IRX(smap)
 
 static bool pad_ok = false;
 static bool mtap_ok = false;
+static bool mmce_ok = false;
+static bool mx4sio_ok = false;
 static bool audio_ok = false;
 static bool spu_ok = false;
 
@@ -110,18 +114,22 @@ void ps2_iop_init(const char *argv0)
 	mtap_ok = sio2 && LOAD_IRX(mtapman);
 	pad_ok = sio2 && LOAD_IRX(padman);
 
+	/* MMCE (SD2PSX / MemCard PRO2): hooks sio2man, exposes mmce0:/mmce1:. */
+	mmce_ok = sio2 && LOAD_IRX(mmceman);
+
 	/* Audio */
 	audio_ok = LOAD_IRX(libsd) && LOAD_IRX(audsrv);
 	/* Our own module (ps2/snesspu): SNES voices on SPU2 voices. */
 	spu_ok = audio_ok && LOAD_IRX(snesspu);
 
-	/* USB mass storage -> mass: */
-	bool usb = LOAD_IRX(usbd) && LOAD_IRX(bdm) && LOAD_IRX(bdmfs_fatfs) &&
-		   LOAD_IRX(usbmass_bd);
+	/* Block Device Manager + FatFS (shared by USB mass storage and MX4SIO). */
+	bool bdm_ok = LOAD_IRX(bdm) && LOAD_IRX(bdmfs_fatfs);
+	bool usb = bdm_ok && LOAD_IRX(usbd) && LOAD_IRX(usbmass_bd);
+	mx4sio_ok = sio2 && bdm_ok && LOAD_IRX(mx4sio_bd);
 
-	/* USB enumeration and the FAT mount are asynchronous: give a stick up
+	/* USB/MX4SIO enumeration and FAT mount are asynchronous: give storage up
 	 * to ~2 s to show up before the base-dir probe runs. */
-	if (usb)
+	if (usb || mx4sio_ok)
 	{
 		struct stat st;
 		for (int i = 0; i < 20; i++)
@@ -144,6 +152,16 @@ bool ps2_iop_pad_ok(void)
 bool ps2_iop_mtap_ok(void)
 {
 	return mtap_ok;
+}
+
+bool ps2_iop_mmce_ok(void)
+{
+	return mmce_ok;
+}
+
+bool ps2_iop_mx4sio_ok(void)
+{
+	return mx4sio_ok;
 }
 
 bool ps2_iop_audio_ok(void)

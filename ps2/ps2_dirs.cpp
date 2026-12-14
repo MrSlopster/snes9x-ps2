@@ -32,13 +32,17 @@ extern "C" {
 }
 
 #include "ps2_dirs.h"
+#include "ps2_config.h"
+#include "ps2_mmce.h"
 #include "snes9x.h"
 #include "memmap.h"
 
-static char base_dir[256];     /* data base */
-static char rom_base_dir[256]; /* ROM base */
-static std::string save_dir;   /* .srm folder of the loaded ROM; empty: <data base>/srm */
+static char base_dir[256];         /* active data base */
+static char default_base_dir[256]; /* auto-detected data base */
+static char rom_base_dir[256];     /* ROM base */
+static std::string save_dir;       /* .srm folder of the loaded ROM; empty: <data base>/srm */
 static bool base_writable = false;
+static bool default_base_writable = false;
 
 /* Can a file be created, written and closed in this folder? */
 static bool dir_writable(const char *dir)
@@ -80,6 +84,10 @@ static const char *boot_candidate(const char *argv0)
 		return NULL;
 	if (strncmp(argv0, "mass", 4) == 0)
 		return "mass:/snes9x";
+	if (strncmp(argv0, "mmce0:", 6) == 0)
+		return "mmce0:/snes9x";
+	if (strncmp(argv0, "mmce1:", 6) == 0)
+		return "mmce1:/snes9x";
 	if (strncmp(argv0, "mc0:", 4) == 0)
 		return "mc0:/snes9x";
 	if (strncmp(argv0, "mc1:", 4) == 0)
@@ -89,17 +97,41 @@ static const char *boot_candidate(const char *argv0)
 	return NULL;
 }
 
+void ps2_dirs_ensure_subdirs(const char *dir)
+{
+	if (!dir || !dir[0])
+		return;
+	mkdir(dir, 0777); /* EEXIST is not an error */
+	for (int j = 0; j <= SAT_DIR; j++)
+	{
+		if (subdir_names[j][0])
+		{
+			char path[300];
+			snprintf(path, sizeof(path), "%s/%s", dir, subdir_names[j]);
+			mkdir(path, 0777);
+		}
+	}
+}
+
 void ps2_dirs_init(const char *argv0)
 {
-	const char *candidates[] = { boot_candidate(argv0), "mass:/snes9x", "mc0:/snes9x", "host:/snes9x" };
+	const char *candidates[] = {
+		boot_candidate(argv0), "mass:/snes9x", "mmce0:/snes9x", "mmce1:/snes9x", "mc0:/snes9x", "host:/snes9x"
+	};
 	const int n_candidates = sizeof(candidates) / sizeof(candidates[0]);
-	int i, j;
+	int i;
 
 	base_dir[0] = 0;
 
 	for (i = 0; i < n_candidates; i++)
 	{
 		if (!candidates[i])
+			continue;
+
+		/* Avoid probing mmceX: if no MMCE card responded to PING. */
+		if (strncmp(candidates[i], "mmce0:", 6) == 0 && !ps2_mmce_present(0))
+			continue;
+		if (strncmp(candidates[i], "mmce1:", 6) == 0 && !ps2_mmce_present(1))
 			continue;
 
 		char probe[64];
@@ -136,22 +168,46 @@ void ps2_dirs_init(const char *argv0)
 			}
 		}
 	}
+	strcpy(default_base_dir, base_dir);
+	default_base_writable = base_writable;
 	printf("ROM base: %s, data base: %s (%s)\n", rom_base_dir, base_dir, base_writable ? "writable" : "NOT writable");
 
-	for (j = 0; j <= SAT_DIR; j++)
-	{
-		if (subdir_names[j][0])
-		{
-			char path[300];
-			snprintf(path, sizeof(path), "%s/%s", base_dir, subdir_names[j]);
-			mkdir(path, 0777);
-		}
-	}
+	ps2_dirs_ensure_subdirs(base_dir);
 }
 
 const char *ps2_base_dir(void)
 {
 	return base_dir;
+}
+
+const char *ps2_default_base_dir(void)
+{
+	return default_base_dir;
+}
+
+bool ps2_dirs_set_storage(int mode)
+{
+	if (mode == PS2_STORAGE_AUTO)
+	{
+		strcpy(base_dir, default_base_dir);
+		base_writable = default_base_writable;
+		ps2_dirs_ensure_subdirs(base_dir);
+		printf("storage: Auto -> %s (%s)\n", base_dir, base_writable ? "writable" : "NOT writable");
+		return true;
+	}
+
+	const char *target = (mode == PS2_STORAGE_MC1) ? "mc1:/snes9x" : "mc0:/snes9x";
+	mkdir(target, 0777);
+	if (!dir_writable(target))
+	{
+		printf("storage: %s is not writable\n", target);
+		return false;
+	}
+	strcpy(base_dir, target);
+	base_writable = true;
+	ps2_dirs_ensure_subdirs(base_dir);
+	printf("storage: Memory Card -> %s\n", base_dir);
+	return true;
 }
 
 const char *ps2_rom_base_dir(void)
@@ -176,8 +232,16 @@ void ps2_dirs_rom_loaded(void)
 {
 	ps2_sram_flush();
 	sram_last_saved_valid = false;
-	std::string folder = rom_folder();
-	save_dir = dir_writable(folder.c_str()) ? folder : std::string();
+	if (ps2_cfg.save_storage != PS2_STORAGE_AUTO)
+	{
+		/* Memory card storage selected: keep all writable files under <base_dir>. */
+		save_dir.clear();
+	}
+	else
+	{
+		std::string folder = rom_folder();
+		save_dir = dir_writable(folder.c_str()) ? folder : std::string();
+	}
 	printf("saves for this ROM: %s\n", ps2_save_dir());
 }
 
